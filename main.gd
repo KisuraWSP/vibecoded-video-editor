@@ -2,7 +2,18 @@ extends Control
 
 const Samples=preload("res://samples.gd")
 const Stage=preload("res://stage.gd")
-const FPS=24
+const PROXY_FPS=24
+const SIZES=[Vector2i(960,540),Vector2i(1280,720),Vector2i(1920,1080),Vector2i(2560,1440),Vector2i(3840,2160)]
+const RATES=[24,25,30,50,60]
+var layer=0
+var video_row=0
+var settings=ConfirmationDialog.new()
+var resolution=OptionButton.new()
+var rate=OptionButton.new()
+var confirm_delete=ConfirmationDialog.new()
+var sources={}
+var fps:int:
+	get: return int(doc.fps)
 const FX=["None","Dissolve","Slide left","Zoom"]
 const EASE=["Linear","Ease in","Ease out","Smooth","Hold","Custom"]
 const LABELS=["Position X","Position Y","Scale","Rotation","Opacity"]
@@ -12,7 +23,7 @@ const WHITE=Color("edf0f6")
 const LINE=Color("2c303b")
 const PANEL=Color("191c24")
 const DARK=Color("101218")
-var doc={"clips":[],"media":[],"channels":[],"title":"Alpine dusk"}
+var doc={"layers":[true,true],"fps":24,"resolution":2,"clips":[],"media":[],"channels":[],"title":"Alpine dusk"}
 var assets={}
 var players=[]
 var time=0.0
@@ -53,6 +64,7 @@ func _ready():
 	view.render_target_update_mode=SubViewport.UPDATE_ALWAYS
 	view.add_child(stage)
 	stage.editor=self
+	setup_settings()
 	add_child(dialog)
 	dialog.access=FileDialog.ACCESS_FILESYSTEM
 	dialog.current_dir=OS.get_system_dir(OS.SYSTEM_DIR_MOVIES)
@@ -75,13 +87,56 @@ func _ready():
 	first.keys.append({"at":6.458333333333333,"v":[-20,0,126,0,100],"ease":3,"curve":[0.2,0.8]})
 	var second=clip("Blue hour",0,5.5)
 	second.fx=1
+	second.layer=1
 	doc.clips=[first,second,clip(song,1,0)]
 	rebuild()
 	testing="--test" in OS.get_cmdline_user_args()
 	if testing: test_editor.call_deferred()
 
+func setup_settings():
+	add_child(confirm_delete)
+	confirm_delete.title="Remove video track"
+	confirm_delete.ok_button_text="Remove"
+	confirm_delete.confirmed.connect(remove_layer)
+	add_child(settings)
+	settings.title="Export MP4"
+	settings.ok_button_text="Choose file…"
+	var stack=VBoxContainer.new()
+	settings.add_child(stack)
+	stack.custom_minimum_size.x=340
+	stack.add_theme_constant_override("separation",10)
+	for pair in [["Resolution",resolution],["Frame rate",rate]]:
+		var caption=Label.new()
+		caption.text=pair[0]
+		stack.add_child(caption)
+		stack.add_child(pair[1])
+	for dims in SIZES:
+		resolution.add_item("%dp     ·     %d × %d"%[dims.y,dims.x,dims.y])
+	for value in RATES: rate.add_item("%d fps"%value)
+	settings.confirmed.connect(func():
+		doc.resolution=resolution.selected
+		doc.fps=RATES[rate.selected]
+		refresh()
+		browse("Export"))
+
+func select_layer(index):
+	layer=clampi(index,0,doc.layers.size()-1)
+	video_row=clampi(video_row,maxi(0,layer-1),mini(layer,maxi(0,doc.layers.size()-2)))
+
+func remove_layer():
+	if doc.layers.size()==1: return
+	checkpoint()
+	doc.layers.remove_at(layer)
+	for i in range(doc.clips.size()-1,-1,-1):
+		var c=doc.clips[i]
+		if c.track: continue
+		if c.layer==layer: doc.clips.remove_at(i)
+		elif c.layer>layer: c.layer-=1
+	selected=-1
+	rebuild()
+
 func clip(id,tr,start):
-	return {"id":id,"track":tr,"start":start,"len":assets[id].len,"trim":0.0,"fx":0,"fade":1.0,"keys":[{"at":0.0,"v":[0,0,100,0,100],"ease":3,"curve":[0.2,0.8]}]}
+	return {"layer":layer if not tr else 0,"id":id,"track":tr,"start":start,"len":assets[id].len,"trim":0.0,"fx":0,"fade":1.0,"keys":[{"at":0.0,"v":[0,0,100,0,100],"ease":3,"curve":[0.2,0.8]}]}
 
 func curve(k,f):
 	match int(k.ease):
@@ -128,11 +183,23 @@ func duration():
 
 func frame(c,t):
 	var a=assets[c.id]
-	if a.has("dir"):
-		var index=clampi(floori(t*FPS+0.00001)+1,1,roundi(a.len*FPS))
-		if index!=a.index:
-			a.tex=ImageTexture.create_from_image(Image.load_from_file(a.dir+"/%06d.jpg"%index))
-			a.index=index
+	if not a.has("dir"): return a.tex
+	var prefix=a.dir+"/"
+	var sample_rate=PROXY_FPS
+	var count=roundi(a.len*sample_rate)
+	if sources.has(c.id):
+		a=sources[c.id]
+		prefix=a.prefix
+		sample_rate=fps
+		count=a.count
+	var index=clampi(floori(t*sample_rate+0.00001)+1,1,count)
+	if index!=a.index:
+		var img=Image.load_from_file(prefix+"%06d.jpg"%index)
+		if not img:
+			render_error=true
+			return null
+		a.tex=ImageTexture.create_from_image(img)
+		a.index=index
 	return a.tex
 
 func sound(path):
@@ -167,6 +234,7 @@ func restore(src,dst):
 	rebuild()
 
 func rebuild():
+	select_layer(layer)
 	for p in players: p.stop(); p.queue_free()
 	players.clear()
 	for c in doc.clips:
@@ -187,8 +255,8 @@ func sync_audio(force=false):
 		if not playing or ch.mute or ch.gain==0 or time<c.start or time>=c.start+c.len: p.stop()
 		elif force or not p.playing: p.play(time-c.start+c.trim)
 
-func seek(t):
-	time=maxf(0,round(t*FPS)/FPS)
+func seek(t,snap=true):
+	time=maxf(0,round(t*fps)/float(fps) if snap else t)
 	sync_audio(true)
 	refresh()
 
@@ -277,6 +345,14 @@ func file_chosen(path):
 
 func valid_project(project):
 	if not project is Dictionary or not project.has_all(["title","media","channels","clips"]): return false
+	if not project.has("layers"): project.layers=[true]
+	if not project.has("fps"): project.fps=24
+	if not project.has("resolution"): project.resolution=2
+	if not project.layers is Array or project.layers.is_empty(): return false
+	if typeof(project.fps) not in [TYPE_FLOAT,TYPE_INT] or project.fps!=int(project.fps) or int(project.fps) not in RATES: return false
+	if typeof(project.resolution) not in [TYPE_FLOAT,TYPE_INT] or project.resolution<0 or project.resolution>=SIZES.size(): return false
+	for enabled in project.layers:
+		if not enabled is bool: return false
 	if not project.title is String or not project.clips is Array or not project.channels is Array or not project.media is Array: return false
 	for id in project.media:
 		if not id is String: return false
@@ -284,6 +360,8 @@ func valid_project(project):
 		if not ch is Dictionary or not ch.has_all(["gain","name","mute"]): return false
 	for c in project.clips:
 		if not c is Dictionary or not c.has_all(["start","len","trim","track","keys","id","fx","fade"]): return false
+		if not c.has("layer"): c.layer=0
+		if typeof(c.layer) not in [TYPE_FLOAT,TYPE_INT] or c.layer!=int(c.layer) or c.layer<0 or c.layer>=project.layers.size(): return false
 		if not c.track is float or c.track<0 or c.track>project.channels.size() or c.track!=int(c.track): return false
 		if not c.fx is float or c.fx<0 or c.fx>=FX.size() or not c.id is String: return false
 		if not c.keys is Array or c.keys.is_empty(): return false
@@ -305,7 +383,7 @@ func finish_load(ok,project,path):
 		doc=project
 		selected=0 if doc.clips.size() else -1
 		channel=mini(1,doc.channels.size())
-		time=0; scroll=0; row=0
+		time=0; scroll=0; row=0; layer=0; video_row=0
 	else:
 		if path not in doc.media: doc.media.append(path)
 		add_clip(path)
@@ -316,7 +394,7 @@ func add_clip(id):
 	var start=time if a.audio else 0.0
 	if not a.audio:
 		for c in doc.clips:
-			if c.track==0: start=maxf(start,c.start+c.len)
+			if c.track==0 and c.layer==layer: start=maxf(start,c.start+c.len)
 	if a.audio or a.has("soundtrack"):
 		if not channel: new_channel("Audio")
 		row=maxi(0,channel-2)
@@ -327,26 +405,62 @@ func add_clip(id):
 	scroll=maxf(0,start-2)
 	rebuild()
 
+var render_error=false
+
+# Decode from the original media at output cadence. Keep the editing cache untouched.
+func prepare_sources(jobs,dims,rate_value):
+	for path in jobs:
+		var job=jobs[path]
+		var vf="fps=%d,scale=%d:%d:force_original_aspect_ratio=decrease"%[rate_value,dims.x,dims.y]
+		if not run_ff(["-i",path,"-t",str(job.end_time),"-an","-vf",vf,"-q:v","1",job.prefix+"%06d.jpg"]): return false
+		while FileAccess.file_exists(job.prefix+"%06d.jpg"%(job.count+1)): job.count+=1
+		if not job.count: return false
+	return true
+
 func export_movie(path):
-	if duration()==0: return
+	if duration()==0:
+		status="Add a clip before exporting"
+		refresh()
+		return
 	busy=true
 	playing=false
 	sync_audio()
 	var before=time
 	var dir=ProjectSettings.globalize_path("user://render"+str(Time.get_ticks_usec()))
 	DirAccess.make_dir_recursive_absolute(dir)
+	var dims=SIZES[int(doc.resolution)]
+	var jobs={}
+	for c in doc.clips:
+		if c.track or not doc.layers[int(c.layer)] or not assets[c.id].has("dir"): continue
+		if not jobs.has(c.id):
+			jobs[c.id]={"prefix":dir+"/src%d_"%jobs.size(),"count":0,"index":0,"end_time":0.0}
+		jobs[c.id].end_time=maxf(jobs[c.id].end_time,c.trim+c.len)
 	var ok=true
-	var count=ceili(duration()*FPS)
+	if not jobs.is_empty():
+		status="Preparing original footage…"
+		refresh()
+		worker.start(prepare_sources.bind(jobs,dims,fps))
+		while worker.is_alive(): await get_tree().process_frame
+		ok=worker.wait_to_finish()
+		if ok: sources=jobs
+	var count=ceili(duration()*fps-0.000001)
+	view.size=dims
+	view.canvas_transform=Transform2D.IDENTITY.scaled(Vector2(dims)/Vector2(960,540))
+	render_error=false
 	for i in count:
-		time=i/24.0
-		status="Rendering %d / %d"%[i+1,count]
+		if not ok: break
+		time=i/float(fps)
+		status="Rendering %dp · %d fps     %d / %d"%[dims.y,fps,i+1,count]
 		refresh()
 		await RenderingServer.frame_post_draw
-		if view.get_texture().get_image().save_jpg(dir+"/%06d.jpg"%i,0.98)!=OK:
+		if render_error or view.get_texture().get_image().save_jpg(dir+"/%06d.jpg"%i,0.98)!=OK:
 			ok=false; break
+	sources={}
+	view.size=Vector2i(960,540)
+	view.canvas_transform=Transform2D.IDENTITY
 	status="Encoding MP4…"
 	refresh()
-	var args=["-framerate","24","-i",dir+"/%06d.jpg"]
+	var args=["-framerate",str(fps),"-i",dir+"/%06d.jpg"]
 	var filters=""
 	var labels=""
 	var n=0
@@ -359,7 +473,7 @@ func export_movie(path):
 		filters+="[%d:a]volume=%f,adelay=%d:all=1[a%d];"%[n,ch.gain/100.0,roundi(c.start*1000),n]
 		labels+="[a%d]"%n
 	if n: args+=["-filter_complex",filters+labels+"amix=inputs=%d:normalize=0,apad[m]"%n,"-map","0:v","-map","[m]","-c:a","aac"]
-	args+=["-t",str(count/24.0),"-c:v","libx264","-pix_fmt","yuv420p","-crf","17","-movflags","+faststart",path]
+	args+=["-t",str(count/float(fps)),"-c:v","libx264","-pix_fmt","yuv420p","-crf","17","-movflags","+faststart",path]
 	worker.start(func():
 		var success=ok and run_ff(args)
 		for file in DirAccess.get_files_at(dir): DirAccess.remove_absolute(dir+"/"+file)
@@ -436,8 +550,8 @@ func diamond(pos,col,r=5):
 	draw_colored_polygon(PackedVector2Array([pos+Vector2.UP*r,pos+Vector2.RIGHT*r,pos+Vector2.DOWN*r,pos+Vector2.LEFT*r]),col)
 
 func stamp(t):
-	var f=roundi(t*FPS)
-	return "%02d:%02d:%02d"%[f/1440,f/24%60,f%24]
+	var f=roundi(t*fps)
+	return "%02d:%02d:%02d"%[f/(fps*60),f/fps%60,f%fps]
 
 func _draw():
 	var w=size.x
@@ -476,7 +590,7 @@ func _draw():
 	label(26,bottom-22,216,"Click media to add to timeline",SUB,13)
 	box(Rect2(262,60,right-270,bottom-60),PANEL,10)
 	label(280,85,180,"Preview",WHITE,16,true)
-	label(right-200,85,172,"960 × 540    /    24 fps",SUB,13,false,2)
+	label(right-200,85,172,"Output   %dp   /   %d fps"%[SIZES[int(doc.resolution)].y,fps],SUB,13,false,2)
 	var pw=minf(right-302,(bottom-164)*16/9)
 	var center=(right+254)/2
 	draw_texture_rect(view.get_texture(),Rect2(center-pw/2,106+(bottom-164-pw*9/16)/2,pw,pw*9/16),false)
@@ -561,8 +675,9 @@ func timeline(top):
 	label(26,y+25,112,"Timeline",WHITE,17,true)
 	button(164,y+10,76,"Split",["split"],false,29)
 	button(248,y+10,80,"Delete",["delete"],false,29)
-	button(336,y+10,126,"+ Channel",["newchannel"],false,29)
-	label(486,y+25,470,"Drag clips to move  ·  Drag edges to trim  ·  Space to play",SUB,13)
+	button(336,y+10,112,"+ Video",["newvideo"],false,29)
+	button(456,y+10,112,"+ Audio",["newchannel"],false,29)
+	label(592,y+25,470,"Drag clips to move  ·  Drag edges to trim  ·  Space to play",SUB,13)
 	button(w-197,y+10,40,"−",["zoom",0.8],false,29)
 	label(w-153,y+25,77,"%d%%"%roundi(zoom/78*100),SUB,13,true,1)
 	button(w-73,y+10,40,"+",["zoom",1.25],false,29)
@@ -574,23 +689,30 @@ func timeline(top):
 		var px=left+(i*step/4.0-scroll)*zoom
 		draw_line(Vector2(px,y+74),Vector2(px,y+(65 if i%4==0 else 70)),SUB)
 		if i%4==0: label(px+4,y+58,mini(55,end-px),"%02d:%02d"%[i*step/240,(i*step/4)%60],SUB,12)
-	label(26,y+59,140,"Channels",SUB,12,true)
-	for j in 3:
-		var track=0 if j==0 else j+row
-		var ty=y+80+(0 if j==0 else 87+(j-1)*64)
-		var height=79 if j==0 else 56
+	label(26,y+59,140,"Tracks",SUB,12,true)
+	for j in 4:
+		var track=0 if j<2 else j-1+row
+		var lane=video_row+1-j
+		var ty=y+80+j*54
+		var height=49
 		box(Rect2(left,ty,end-left,height),DARK)
 		if track>doc.channels.size(): continue
 		if not track:
-			label(26,ty+39,138,"V1     Video",WHITE,14,true)
+			if lane>=doc.layers.size(): continue
+			var active=lane==layer
+			if active: box(Rect2(17,ty,146,height),Color("31304b"))
+			label(25,ty+24,69,"V%d  Video"%(lane+1),Color("c6bbff") if active else WHITE,13,true)
+			hit(Rect2(17,ty,77,height),["layer",lane])
+			button(94,ty+11,42,"Hide" if doc.layers[lane] else "Show",["visible",lane],not doc.layers[lane],27)
+			if doc.layers.size()>1: button(139,ty+11,24,"×",["removevideo",lane],false,27)
 		else:
 			var ch=doc.channels[track-1]
-			label(26,ty+28,102,"A%d   %s"%[track,ch.name],MINT if track==channel else WHITE,14,true)
+			label(26,ty+24,102,"A%d   %s"%[track,ch.name],MINT if track==channel else WHITE,14,true)
 			hit(Rect2(16,ty,111,height),["channel",track])
-			button(130,ty+14,34,"M",["mute",track],ch.mute,28)
+			button(130,ty+10,34,"M",["mute",track],ch.mute,28)
 		for i in doc.clips.size():
 			var c=doc.clips[i]
-			if c.track!=track: continue
+			if c.track!=track or (not track and c.layer!=lane): continue
 			var start=left+(c.start-scroll)*zoom
 			var a=maxf(left,start)
 			var b=minf(end,start+c.len*zoom)
@@ -601,27 +723,27 @@ func timeline(top):
 			hit(rect,["clip",i,start,start+c.len*zoom])
 			var asset=assets[c.id]
 			if track:
-				wave(asset,Rect2(a,ty+19,b-a,34),Color("56c6b4"),c.trim+(a-start)/zoom,(b-a)/zoom)
+				wave(asset,Rect2(a,ty+18,b-a,28),Color("56c6b4"),c.trim+(a-start)/zoom,(b-a)/zoom)
 			else:
 				var tiles=maxi(1,roundi((b-a-6)/78))
 				var tw=maxf(0,(b-a-6)/tiles)
 				for tile in tiles:
-					draw_texture_rect(asset.get("thumb",asset.tex),Rect2(a+3+tile*tw,ty+23,tw,40),false)
+					draw_texture_rect(asset.get("thumb",asset.tex),Rect2(a+3+tile*tw,ty+19,tw,26),false)
 				if c.fx:
 					var width=minf(b,start+c.fade*zoom)-a
 					if width>0:
-						draw_colored_polygon(PackedVector2Array([Vector2(a,ty+23),Vector2(a+width,ty+23),Vector2(a,ty+63)]),Color(0.75,0.71,1,0.7))
-			if b-a>25: label(a+8,ty+12,b-a-14,c.id.get_file().get_basename(),WHITE,12,true)
+						draw_colored_polygon(PackedVector2Array([Vector2(a,ty+19),Vector2(a+width,ty+19),Vector2(a,ty+45)]),Color(0.75,0.71,1,0.7))
+			if b-a>25: label(a+8,ty+10,b-a-14,c.id.get_file().get_basename(),WHITE,12,true)
 			if selected==i: draw_rect(rect.grow(-1),accent,false,2)
 		if track==0:
 			for i in doc.clips.size():
 				var c=doc.clips[i]
-				if c.track: continue
+				if c.track or c.layer!=lane: continue
 				for k in c.keys:
 					if k.at<0 or k.at>c.len: continue
 					var kx=left+(c.start+k.at-scroll)*zoom
 					if kx<left or kx>end: continue
-					var pos=Vector2(maxf(left+5,kx),ty+70)
+					var pos=Vector2(maxf(left+5,kx),ty+41)
 					diamond(pos,MINT if selected==i else WHITE)
 					hit(Rect2(pos-Vector2(7,8),Vector2(14,16)),["diamond",i,k])
 	var play=left+(time-scroll)*zoom
@@ -630,7 +752,7 @@ func timeline(top):
 		draw_colored_polygon(PackedVector2Array([Vector2(play-6,y+48),Vector2(play+6,y+48),Vector2(play+6,y+60),Vector2(play,y+66),Vector2(play-6,y+60)]),MINT)
 
 func _input(e):
-	if busy or dialog.visible or prompt_box.visible: return
+	if busy or settings.visible or confirm_delete.visible or dialog.visible or prompt_box.visible: return
 	if e is InputEventKey and e.pressed and not e.echo:
 		match e.keycode:
 			KEY_SPACE: action(["play"],Vector2.ZERO)
@@ -648,6 +770,7 @@ func _input(e):
 		if e.button_index in [4,5,6,7]:
 			var delta=1 if e.button_index in [5,7] else -1
 			if e.position.y<size.y-324: media_row+=delta
+			elif e.position.x<174 and e.position.y<size.y-128: video_row=clampi(video_row-delta,0,maxi(0,doc.layers.size()-2))
 			elif e.position.x<174: row=clampi(row+delta,0,maxi(0,doc.channels.size()-2))
 			else: scroll=clampf(scroll+delta*80/zoom,0,duration())
 			queue_redraw()
@@ -661,13 +784,13 @@ func action(a,p):
 	var c=current()
 	if c and not c.track and a[0] in ["field","key","curve","ease"]:
 		if time<c.start or time>=c.start+c.len:
-			seek(clampf(time,c.start,c.start+c.len-1.0/FPS))
+			seek(clampf(time,c.start,c.start+c.len-1.0/float(fps)))
 	if playing and a[0]!="play": toggle(); seek(time)
-	if a[0]=="play" and playing: time=round(time*FPS)/FPS
+	if a[0]=="play" and playing: time=round(time*fps)/float(fps)
 	status=""
 	match a[0]:
 		"play": toggle()
-		"step": seek(clampf(time+a[1]/24.0,0,duration()))
+		"step": seek(clampf(time+a[1]/float(fps),0,duration()))
 		"seek": drag=["seek"]; motion(p)
 		"zoom":
 			zoom=clampf(zoom*a[1],12,450)
@@ -676,12 +799,28 @@ func action(a,p):
 		"Redo": restore(future,history)
 		"New":
 			checkpoint()
-			doc={"title":"Untitled","clips":[],"channels":[],"media":[]}
+			doc={"layers":[true,true],"fps":24,"resolution":2,"title":"Untitled","clips":[],"channels":[],"media":[]}
 			new_channel("Audio 1")
-			time=0; scroll=0; selected=-1
+			time=0; scroll=0; layer=0; video_row=0; selected=-1
 			rebuild()
 		"title": ask("Project title",doc.title,func(s): checkpoint(); doc.title=s)
-		"Import","Open","Save","Export": browse(a[0])
+		"Import","Open","Save": browse(a[0])
+		"Export":
+			resolution.select(int(doc.resolution))
+			rate.select(RATES.find(fps))
+			settings.popup_centered()
+		"layer": select_layer(a[1])
+		"visible":
+			checkpoint()
+			doc.layers[a[1]]=not doc.layers[a[1]]
+		"newvideo":
+			checkpoint()
+			doc.layers.append(true)
+			select_layer(doc.layers.size()-1)
+		"removevideo":
+			select_layer(a[1])
+			confirm_delete.dialog_text="Remove V%d and all clips on it?"%(layer+1)
+			confirm_delete.popup_centered()
 		"add": checkpoint(); add_clip(a[1])
 		"newchannel": ask("Add audio channel","Audio "+str(doc.channels.size()+1),func(s): checkpoint(); new_channel(s); selected=-1)
 		"rename": ask("Channel name",doc.channels[channel-1].name,func(s): checkpoint(); doc.channels[channel-1].name=s)
@@ -703,16 +842,18 @@ func action(a,p):
 		"clip":
 			selected=a[1]; c=current()
 			if c.track: channel=int(c.track)
+			else: select_layer(c.layer)
 			var mode="move"
 			if absf(p.x-a[2])<7: mode="left"
 			elif absf(p.x-a[3])<7: mode="right"
 			checkpoint()
 			drag=[mode,p.x,c.duplicate(true)]
-			seek(clampf(scroll+(p.x-174)/zoom,c.start,c.start+c.len-1.0/FPS))
+			seek(clampf(scroll+(p.x-174)/zoom,c.start,c.start+c.len-1.0/float(fps)))
 		"diamond":
 			selected=a[1]
+			select_layer(current().layer)
 			checkpoint()
-			seek(current().start+a[2].at)
+			seek(current().start+a[2].at,false)
 			drag=["diamond",a[2],p.x,a[2].at]
 		"key":
 			if c and not c.track:
@@ -743,22 +884,26 @@ func motion(p):
 			var i=drag[3]
 			drag[2].v[i]=clampf(drag[4]+p.x-drag[1],[-1920,-1080,1,-720,0][i],[1920,1080,500,720,100][i])
 		"diamond":
-			var t=clampf(drag[3]+round((p.x-drag[2])/zoom*FPS)/FPS,0,c.len)
+			var t=clampf(drag[3]+round((p.x-drag[2])/zoom*fps)/float(fps),0,c.len)
 			for k in c.keys:
-				if not is_same(k,drag[1]) and absf(k.at-t)<0.04: return
+				if not is_same(k,drag[1]) and absf(k.at-t)<0.0001: return
 			drag[1].at=t
 			c.keys.sort_custom(func(a,b): return a.at<b.at)
-			seek(c.start+t)
+			seek(c.start+t,false)
 		"move","left","right":
 			var base=drag[2]
-			var dt=round((p.x-drag[1])/zoom*FPS)/FPS
+			var dt=round((p.x-drag[1])/zoom*fps)/float(fps)
 			if drag[0]=="move":
 				c.start=maxf(0,base.start+dt)
-				if c.track and p.y>=size.y-149:
-					var target=row+(1 if p.y<size.y-87 else 2)
+				var slot=floori((p.y-size.y+236)/54)
+				if not c.track and slot in [0,1]:
+					var target=video_row+1-slot
+					if target<doc.layers.size(): c.layer=target; layer=target
+				if c.track and slot in [2,3]:
+					var target=row+slot-1
 					if target<=doc.channels.size(): c.track=target; channel=target
 			elif drag[0]=="left":
-				dt=clampf(dt,-minf(base.start,base.trim),base.len-1.0/FPS)
+				dt=clampf(dt,-minf(base.start,base.trim),base.len-1.0/float(fps))
 				c.start=base.start+dt
 				c.trim=base.trim+dt
 				c.len=base.len-dt
@@ -766,7 +911,7 @@ func motion(p):
 				for k in c.keys: k.at-=dt
 			else:
 				var limit=assets[c.id].len-c.trim if assets[c.id].has("dir") or c.track else 3600
-				c.len=clampf(base.len+dt,1.0/FPS,limit)
+				c.len=clampf(base.len+dt,1.0/float(fps),limit)
 	refresh()
 
 func test_editor():
@@ -774,6 +919,24 @@ func test_editor():
 	await RenderingServer.frame_post_draw
 	get_viewport().get_texture().get_image().save_png("/tmp/framebay.png")
 	assert(duration()==12)
+	var old=JSON.parse_string(JSON.stringify(doc))
+	for field in ["fps","resolution","layers"]: old.erase(field)
+	for c in old.clips: c.erase("layer")
+	assert(valid_project(old) and old.layers==[true] and old.clips[1].layer==0)
+	action(["clip",0,174,681],Vector2(252,size.y-160))
+	motion(Vector2(252,size.y-215))
+	assert(current().layer==1)
+	motion(Vector2(252,size.y-160))
+	assert(current().layer==0)
+	drag=[]
+	seek(6)
+	await RenderingServer.frame_post_draw
+	var mixed=view.get_texture().get_image().get_pixel(480,80)
+	action(["visible",1],Vector2.ZERO)
+	await RenderingServer.frame_post_draw
+	assert(mixed!=view.get_texture().get_image().get_pixel(480,80))
+	action(["visible",1],Vector2.ZERO)
+	print("Legacy project, track movement and compositing OK")
 	seek(2)
 	action(["field",0],Vector2.ZERO)
 	motion(Vector2(70,0))
@@ -786,6 +949,17 @@ func test_editor():
 	new_channel("Test")
 	delete_channel()
 	assert(doc.channels.size()==2)
+	action(["newvideo"],Vector2.ZERO)
+	assert(layer==2 and doc.layers.size()==3)
+	remove_layer()
+	assert(doc.layers.size()==2)
+	action(["Export"],Vector2.ZERO)
+	resolution.select(2)
+	rate.select(4)
+	settings.hide()
+	settings.confirmed.emit()
+	dialog.hide()
+	assert(fps==60)
 	doc.clips[0].len=1
 	doc.clips[1].start=0.5
 	doc.clips[1].len=1
@@ -814,7 +988,13 @@ func test_editor():
 	assert(doc.clips.size()==5)
 	seek(2)
 	await RenderingServer.frame_post_draw
+	assert(fps==60 and doc.layers.size()==2 and doc.clips[1].layer==1)
 	print("Round trip OK")
+	var second_path=ProjectSettings.globalize_path("user://framebay-reexport.mp4")
+	await export_movie(second_path)
+	while busy: await get_tree().process_frame
+	assert(status=="MP4 exported")
+	print("Original source export OK")
 	get_tree().quit()
 
 func _exit_tree():

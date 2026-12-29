@@ -4,8 +4,12 @@ var editor
 func _draw():
 	draw_rect(Rect2(0,0,960,540),Color.BLACK)
 	var t=editor.time
+	for layer in editor.doc.layers.size():
+		if editor.doc.layers[layer]: draw_layer(layer,t)
+
+func draw_layer(layer,t):
 	for c in editor.doc.clips:
-		if c.track!=0 or t<c.start or t>=c.start+c.len: continue
+		if c.track!=0 or c.layer!=layer or t<c.start or t>=c.start+c.len: continue
 		var tex=editor.frame(c,t-c.start+c.trim)
 		if not tex: continue
 		var p=editor.pose(c,t-c.start)
