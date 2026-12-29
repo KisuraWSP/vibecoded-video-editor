@@ -1,0 +1,821 @@
+extends Control
+
+const Samples=preload("res://samples.gd")
+const Stage=preload("res://stage.gd")
+const FPS=24
+const FX=["None","Dissolve","Slide left","Zoom"]
+const EASE=["Linear","Ease in","Ease out","Smooth","Hold","Custom"]
+const LABELS=["Position X","Position Y","Scale","Rotation","Opacity"]
+const MINT=Color("68ebcd")
+const SUB=Color("929baa")
+const WHITE=Color("edf0f6")
+const LINE=Color("2c303b")
+const PANEL=Color("191c24")
+const DARK=Color("101218")
+var doc={"clips":[],"media":[],"channels":[],"title":"Alpine dusk"}
+var assets={}
+var players=[]
+var time=0.0
+var playing=false
+var selected=0
+var channel=1
+var zoom=78.0
+var scroll=0.0
+var row=0
+var view=SubViewport.new()
+var stage=Stage.new()
+var ff="ffmpeg"
+var history=[]
+var future=[]
+var hits=[]
+var drag=[]
+var status=""
+var busy=false
+var worker=Thread.new()
+var font=SystemFont.new()
+var bold=SystemFont.new()
+var file_action=""
+var dialog=FileDialog.new()
+var prompt_box=ConfirmationDialog.new()
+var entry=LineEdit.new()
+var on_name:Callable
+var testing=false
+
+func _ready():
+	get_window().min_size=Vector2i(960,610)
+	font.font_names=["Helvetica Neue","Arial","DejaVu Sans"]
+	bold.font_names=font.font_names
+	bold.font_weight=650
+	for path in [ProjectSettings.globalize_path("res://.tools/imageio_ffmpeg/binaries/ffmpeg-macos-aarch64-v9.0"),"/opt/homebrew/bin/ffmpeg","/usr/local/bin/ffmpeg","/usr/bin/ffmpeg"]:
+		if FileAccess.file_exists(path): ff=path; break
+	add_child(view)
+	view.size=Vector2i(960,540)
+	view.render_target_update_mode=SubViewport.UPDATE_ALWAYS
+	view.add_child(stage)
+	stage.editor=self
+	add_child(dialog)
+	dialog.access=FileDialog.ACCESS_FILESYSTEM
+	dialog.current_dir=OS.get_system_dir(OS.SYSTEM_DIR_MOVIES)
+	dialog.file_selected.connect(file_chosen)
+	add_child(prompt_box)
+	prompt_box.add_child(entry)
+	entry.custom_minimum_size.x=300
+	prompt_box.confirmed.connect(func(): if entry.text.strip_edges()!="": on_name.call(entry.text.strip_edges()); refresh())
+	entry.text_submitted.connect(func(_s): prompt_box.hide(); prompt_box.confirmed.emit())
+	doc.channels=[{"name":"Music","gain":75,"mute":false},{"name":"Voice","gain":100,"mute":false}]
+	for night in [false,true]:
+		var id="Blue hour" if night else "Golden hour"
+		assets[id]={"tex":Samples.landscape(night),"len":6.5,"audio":false}
+		doc.media.append(id)
+	Samples.music()
+	var song=ProjectSettings.globalize_path("user://Drift.wav")
+	assets[song]=sound(song)
+	doc.media.append(song)
+	var first=clip("Golden hour",0,0)
+	first.keys.append({"at":6.458333333333333,"v":[-20,0,126,0,100],"ease":3,"curve":[0.2,0.8]})
+	var second=clip("Blue hour",0,5.5)
+	second.fx=1
+	doc.clips=[first,second,clip(song,1,0)]
+	rebuild()
+	testing="--test" in OS.get_cmdline_user_args()
+	if testing: test_editor.call_deferred()
+
+func clip(id,tr,start):
+	return {"id":id,"track":tr,"start":start,"len":assets[id].len,"trim":0.0,"fx":0,"fade":1.0,"keys":[{"at":0.0,"v":[0,0,100,0,100],"ease":3,"curve":[0.2,0.8]}]}
+
+func curve(k,f):
+	match int(k.ease):
+		1: return f*f*f
+		2: return 1-pow(1-f,3)
+		3: return f*f*(3-2*f)
+		4: return 0.0 if f<1 else 1.0
+		5: return 3*(1-f)*(1-f)*f*k.curve[0]+3*(1-f)*f*f*k.curve[1]+f*f*f
+	return f
+
+func pose(c,t):
+	var a=c.keys[0]
+	if t<=a.at: return a.v.duplicate()
+	for b in c.keys.slice(1):
+		if t<b.at:
+			var v=[]
+			var f=curve(a,(t-a.at)/(b.at-a.at))
+			for j in 5: v.append(lerpf(a.v[j],b.v[j],f))
+			return v
+		a=b
+	return a.v.duplicate()
+
+func current():
+	return doc.clips[selected] if selected>=0 and selected<doc.clips.size() else null
+
+func key_at(c,create=false):
+	var t=clampf(time-c.start,0,c.len)
+	var prev=c.keys[0]
+	for k in c.keys:
+		if absf(t-k.at)<0.0001: return k
+		if k.at<t: prev=k
+	if not create: return null
+	var k=prev.duplicate(true)
+	k.v=pose(c,t)
+	k.at=t
+	c.keys.append(k)
+	c.keys.sort_custom(func(a,b): return a.at<b.at)
+	return k
+
+func duration():
+	var end=0.0
+	for c in doc.clips: end=maxf(end,c.start+c.len)
+	return end
+
+func frame(c,t):
+	var a=assets[c.id]
+	if a.has("dir"):
+		var index=clampi(floori(t*FPS+0.00001)+1,1,roundi(a.len*FPS))
+		if index!=a.index:
+			a.tex=ImageTexture.create_from_image(Image.load_from_file(a.dir+"/%06d.jpg"%index))
+			a.index=index
+	return a.tex
+
+func sound(path):
+	var wav=AudioStreamWAV.load_from_file(path)
+	if not wav: return {}
+	var data=wav.data
+	var peaks=[]
+	var step=maxi(1,data.size()/1200)
+	for i in 1200:
+		var peak=0
+		for j in range(i*step,mini(data.size()-1,(i+1)*step),18):
+			peak=maxi(peak,absi(data.decode_s16(j-j%2)))
+		peaks.append(peak/32768.0)
+	return {"audio":true,"wav":wav,"len":wav.get_length(),"peaks":peaks,"path":path}
+
+func refresh():
+	stage.queue_redraw()
+	queue_redraw()
+
+func checkpoint():
+	history.append(doc.duplicate(true))
+	if history.size()>80: history.pop_front()
+	future.clear()
+	status=""
+
+func restore(src,dst):
+	if src.is_empty(): return
+	dst.append(doc)
+	doc=src.pop_back()
+	selected=mini(selected,doc.clips.size()-1)
+	channel=clampi(channel,0,doc.channels.size())
+	rebuild()
+
+func rebuild():
+	for p in players: p.stop(); p.queue_free()
+	players.clear()
+	for c in doc.clips:
+		var p=AudioStreamPlayer.new()
+		add_child(p)
+		if c.track>0: p.stream=assets[c.id].wav
+		players.append(p)
+	row=clampi(row,0,maxi(0,doc.channels.size()-2))
+	seek(minf(time,duration()))
+
+func sync_audio(force=false):
+	for i in players.size():
+		var p=players[i]
+		if not p.stream: continue
+		var c=doc.clips[i]
+		var ch=doc.channels[int(c.track)-1]
+		p.volume_db=linear_to_db(maxf(0.0001,ch.gain/100.0))
+		if not playing or ch.mute or ch.gain==0 or time<c.start or time>=c.start+c.len: p.stop()
+		elif force or not p.playing: p.play(time-c.start+c.trim)
+
+func seek(t):
+	time=maxf(0,round(t*FPS)/FPS)
+	sync_audio(true)
+	refresh()
+
+func toggle():
+	playing=!playing
+	if playing and time>=duration(): time=0; scroll=0
+	sync_audio(true)
+	refresh()
+
+func _process(dt):
+	if playing:
+		time+=dt
+		if time>=duration(): playing=false; time=duration()
+		if time<scroll or time>scroll+(size.x-190)/zoom: scroll=time
+		sync_audio()
+		refresh()
+
+func run_ff(args):
+	var errors=[]
+	var code=OS.execute(ff,PackedStringArray(["-nostdin","-loglevel","error","-y"]+args),errors,true)
+	if code!=0: print(errors)
+	return code==0
+
+func load_asset(path):
+	if assets.has(path): return true
+	if not FileAccess.file_exists(path): return false
+	if path.get_extension().to_lower() in ["png","jpg","jpeg","webp"]:
+		var img=Image.load_from_file(path)
+		if not img: return false
+		assets[path]={"audio":false,"len":5.0,"tex":ImageTexture.create_from_image(img)}
+		return true
+	var dir=ProjectSettings.globalize_path("user://"+(path+str(FileAccess.get_modified_time(path))).md5_text())
+	DirAccess.make_dir_recursive_absolute(dir)
+	var audio=path.get_extension().to_lower() in ["wav","mp3","aac","flac","ogg","m4a"]
+	var out=dir+"/audio.wav"
+	var args=["-i",path]
+	if not audio: args+=["-an","-vf","fps=24,scale=960:540:force_original_aspect_ratio=decrease","-q:v","2",dir+"/%06d.jpg"]
+	if audio: args+=["-vn","-ac","2","-ar","44100",out]
+	if not FileAccess.file_exists(dir+"/ready") and not run_ff(args): return false
+	if audio:
+		var a=sound(out)
+		if a.is_empty(): return false
+		assets[path]=a
+	else:
+		var count=0
+		while FileAccess.file_exists(dir+"/%06d.jpg"%(count+1)): count+=1
+		if count==0: return false
+		var tex=ImageTexture.create_from_image(Image.load_from_file(dir+"/000001.jpg"))
+		assets[path]={"audio":false,"dir":dir,"index":1,"tex":tex,"thumb":tex,"len":count/24.0}
+		if not FileAccess.file_exists(dir+"/ready"): run_ff(["-i",path,"-vn","-ac","2","-ar","44100",out])
+		if FileAccess.file_exists(out) and FileAccess.get_size(out)>44:
+			var a=sound(out)
+			if not a.is_empty(): assets[out]=a; assets[path].soundtrack=out
+	FileAccess.open(dir+"/ready",FileAccess.WRITE).close()
+	return true
+
+func browse(kind):
+	file_action=kind
+	dialog.file_mode=FileDialog.FILE_MODE_SAVE_FILE if kind in ["Save","Export"] else FileDialog.FILE_MODE_OPEN_FILE
+	dialog.filters=PackedStringArray([{"Import":"*.mp4,*.mov,*.mkv,*.webm,*.avi,*.png,*.jpg,*.jpeg,*.webp,*.wav,*.mp3,*.aac,*.flac,*.ogg,*.m4a ; Media","Save":"*.framebay","Open":"*.framebay","Export":"*.mp4"}[kind]])
+	dialog.title=kind
+	dialog.current_file=doc.title+(".mp4" if kind=="Export" else ".framebay") if kind in ["Save","Export"] else ""
+	dialog.popup_centered_ratio(0.72)
+
+func file_chosen(path):
+	match file_action:
+		"Save":
+			var f=FileAccess.open(path,FileAccess.WRITE)
+			if f: f.store_string(JSON.stringify(doc)); status="Project saved"
+			else: status="Save failed"
+		"Export": export_movie(path)
+		"Import","Open":
+			var project=null
+			if file_action=="Open":
+				project=JSON.parse_string(FileAccess.get_file_as_string(path))
+				if not valid_project(project):
+					status="Invalid project"; refresh(); return
+			busy=true
+			status="Preparing media…"
+			worker.start(func():
+				var ok=true
+				for id in (project.media if project else [path]):
+					if not load_asset(id): ok=false; break
+				finish_load.call_deferred(ok,project,path))
+	refresh()
+
+func valid_project(project):
+	if not project is Dictionary or not project.has_all(["title","media","channels","clips"]): return false
+	if not project.title is String or not project.clips is Array or not project.channels is Array or not project.media is Array: return false
+	for id in project.media:
+		if not id is String: return false
+	for ch in project.channels:
+		if not ch is Dictionary or not ch.has_all(["gain","name","mute"]): return false
+	for c in project.clips:
+		if not c is Dictionary or not c.has_all(["start","len","trim","track","keys","id","fx","fade"]): return false
+		if not c.track is float or c.track<0 or c.track>project.channels.size() or c.track!=int(c.track): return false
+		if not c.fx is float or c.fx<0 or c.fx>=FX.size() or not c.id is String: return false
+		if not c.keys is Array or c.keys.is_empty(): return false
+		for k in c.keys:
+			if not k is Dictionary or not k.has_all(["at","v","ease","curve"]): return false
+			if not k.v is Array or k.v.size()!=5 or not k.curve is Array or k.curve.size()!=2: return false
+			if not k.ease is float or k.ease<0 or k.ease>=EASE.size(): return false
+	return true
+
+func finish_load(ok,project,path):
+	worker.wait_to_finish()
+	busy=false
+	if project:
+		for c in project.clips:
+			if not assets.has(c.id) or assets[c.id].audio!=(c.track>0): ok=false
+	if not ok: status="Missing media or decode failed. Check FFmpeg."; refresh(); return
+	checkpoint()
+	if project:
+		doc=project
+		selected=0 if doc.clips.size() else -1
+		channel=mini(1,doc.channels.size())
+		time=0; scroll=0; row=0
+	else:
+		if path not in doc.media: doc.media.append(path)
+		add_clip(path)
+	rebuild()
+
+func add_clip(id):
+	var a=assets[id]
+	var start=time if a.audio else 0.0
+	if not a.audio:
+		for c in doc.clips:
+			if c.track==0: start=maxf(start,c.start+c.len)
+	if a.audio or a.has("soundtrack"):
+		if not channel: new_channel("Audio")
+		row=maxi(0,channel-2)
+	selected=doc.clips.size()
+	doc.clips.append(clip(id,channel if a.audio else 0,start))
+	if a.has("soundtrack"): doc.clips.append(clip(a.soundtrack,channel,start))
+	time=start
+	scroll=maxf(0,start-2)
+	rebuild()
+
+func export_movie(path):
+	if duration()==0: return
+	busy=true
+	playing=false
+	sync_audio()
+	var before=time
+	var dir=ProjectSettings.globalize_path("user://render"+str(Time.get_ticks_usec()))
+	DirAccess.make_dir_recursive_absolute(dir)
+	var ok=true
+	var count=ceili(duration()*FPS)
+	for i in count:
+		time=i/24.0
+		status="Rendering %d / %d"%[i+1,count]
+		refresh()
+		await RenderingServer.frame_post_draw
+		if view.get_texture().get_image().save_jpg(dir+"/%06d.jpg"%i,0.98)!=OK:
+			ok=false; break
+	status="Encoding MP4…"
+	refresh()
+	var args=["-framerate","24","-i",dir+"/%06d.jpg"]
+	var filters=""
+	var labels=""
+	var n=0
+	for c in doc.clips:
+		if not c.track: continue
+		var ch=doc.channels[int(c.track)-1]
+		if ch.mute or ch.gain==0: continue
+		n+=1
+		args+=["-ss",str(c.trim),"-t",str(c.len),"-i",assets[c.id].path]
+		filters+="[%d:a]volume=%f,adelay=%d:all=1[a%d];"%[n,ch.gain/100.0,roundi(c.start*1000),n]
+		labels+="[a%d]"%n
+	if n: args+=["-filter_complex",filters+labels+"amix=inputs=%d:normalize=0,apad[m]"%n,"-map","0:v","-map","[m]","-c:a","aac"]
+	args+=["-t",str(count/24.0),"-c:v","libx264","-pix_fmt","yuv420p","-crf","17","-movflags","+faststart",path]
+	worker.start(func():
+		var success=ok and run_ff(args)
+		for file in DirAccess.get_files_at(dir): DirAccess.remove_absolute(dir+"/"+file)
+		DirAccess.remove_absolute(dir)
+		finish_export.call_deferred(success,before))
+	
+func finish_export(ok,before):
+	worker.wait_to_finish()
+	busy=false
+	status="MP4 exported" if ok else "Export failed. Check FFmpeg and disk space."
+	seek(before)
+
+func ask(title,value,cb):
+	prompt_box.title=title
+	entry.text=value
+	on_name=cb
+	prompt_box.popup_centered()
+	entry.grab_focus()
+	entry.select_all()
+
+func new_channel(s):
+	doc.channels.append({"name":s,"gain":100,"mute":false})
+	channel=doc.channels.size()
+	row=maxi(0,channel-2)
+
+func delete_channel():
+	checkpoint()
+	doc.channels.remove_at(channel-1)
+	for c in doc.clips.duplicate():
+		if c.track==channel: doc.clips.erase(c)
+		elif c.track>channel: c.track-=1
+	channel=mini(channel,doc.channels.size())
+	selected=-1
+	rebuild()
+
+func cut():
+	var c=current()
+	if not c or time<=c.start or time>=c.start+c.len: return
+	checkpoint()
+	var offset=time-c.start
+	key_at(c,true)
+	var right=c.duplicate(true)
+	right.start=time
+	right.trim+=offset
+	right.len-=offset
+	right.fx=0
+	c.len=offset
+	c.keys=c.keys.filter(func(k): return k.at<=offset)
+	right.keys=right.keys.filter(func(k): return k.at>=offset)
+	for k in right.keys: k.at-=offset
+	selected+=1
+	doc.clips.insert(selected,right)
+	rebuild()
+
+func box(r,col,radius=6):
+	var style=StyleBoxFlat.new()
+	style.bg_color=col
+	style.set_corner_radius_all(radius)
+	draw_style_box(style,r)
+
+func label(x,y,w,s,col=WHITE,sz=14,strong=false,align=0):
+	draw_string(bold if strong else font,Vector2(x,y+sz*0.36),str(s),align,w,sz,col)
+
+func hit(r,action):
+	hits.append([r,action])
+
+func button(x,y,w,s,action,primary=false,h=32):
+	var r=Rect2(x,y,w,h)
+	box(r,MINT if primary else (Color("363c48") if r.has_point(get_local_mouse_position()) else Color("272c36")))
+	label(x,y+h/2,w,s,DARK if primary else WHITE,14,true,1)
+	hit(r,action)
+
+func diamond(pos,col,r=5):
+	draw_colored_polygon(PackedVector2Array([pos+Vector2.UP*r,pos+Vector2.RIGHT*r,pos+Vector2.DOWN*r,pos+Vector2.LEFT*r]),col)
+
+func stamp(t):
+	var f=roundi(t*FPS)
+	return "%02d:%02d:%02d"%[f/1440,f/24%60,f%24]
+
+func _draw():
+	var w=size.x
+	var h=size.y
+	var bottom=h-324
+	var right=w-300
+	draw_rect(Rect2(Vector2.ZERO,size),DARK)
+	for i in 3:
+		draw_line(Vector2(24+i*8,40),Vector2(34+i*8,18),MINT,5,true)
+	label(62,29,122,"Framebay",WHITE,21,true)
+	label(208,29,250,doc.title+"   ⌄",SUB,15,true)
+	hit(Rect2(204,10,250,40),["title"])
+	var x=w-584
+	for a in ["New","Open","Save","Undo","Redo"]:
+		button(x,13,78,a,[a]); x+=86
+	button(w-148,13,130,"Export MP4",["Export"],true)
+	box(Rect2(10,60,244,bottom-60),PANEL,10)
+	label(27,86,150,"Media",WHITE,18,true)
+	button(149,71,90,"+ Import",["Import"],false,30)
+	var y=116
+	var limit=int((bottom-158)/76)
+	media_row=clampi(media_row,0,maxi(0,doc.media.size()-limit))
+	for id in doc.media.slice(media_row,media_row+limit):
+		var a=assets[id]
+		var rect=Rect2(24,y,216,68)
+		box(rect,Color("282d37") if rect.has_point(get_local_mouse_position()) else Color("20242e"))
+		var thumb=Rect2(31,y+8,86,52)
+		if a.audio:
+			box(thumb,Color("193e3c"))
+			wave(a,thumb,MINT,0,a.len)
+		else: draw_texture_rect(a.get("thumb",a.tex),thumb,false)
+		label(127,y+23,108,id.get_file().get_basename(),WHITE,13,true)
+		label(127,y+45,110,"%.2fs   ·   %s"%[a.len,"Audio" if a.audio else "Visual"],SUB,12)
+		hit(rect,["add",id])
+		y+=76
+	label(26,bottom-22,216,"Click media to add to timeline",SUB,13)
+	box(Rect2(262,60,right-270,bottom-60),PANEL,10)
+	label(280,85,180,"Preview",WHITE,16,true)
+	label(right-200,85,172,"960 × 540    /    24 fps",SUB,13,false,2)
+	var pw=minf(right-302,(bottom-164)*16/9)
+	var center=(right+254)/2
+	draw_texture_rect(view.get_texture(),Rect2(center-pw/2,106+(bottom-164-pw*9/16)/2,pw,pw*9/16),false)
+	label(280,bottom-28,125,stamp(time),MINT,15,true)
+	button(center-102,bottom-44,49,"−1f",["step",-1])
+	button(center-45,bottom-44,90,"Pause" if playing else "Play",["play"],true)
+	button(center+53,bottom-44,49,"+1f",["step",1])
+	label(right-145,bottom-28,117,stamp(duration()),SUB,14,true,2)
+	inspector(right,bottom)
+	timeline(bottom)
+	if status!="":
+		box(Rect2(w/2-196,62,392,38),Color("313945"))
+		label(w/2-191,81,382,status,MINT,14,true,1)
+
+var media_row=0
+func wave(a,r,col,start,length):
+	for i in range(2,int(r.size.x)-1,3):
+		var peak=a.peaks[clampi(int((start+length*i/r.size.x)/a.len*1200),0,1199)]
+		var height=maxf(1,peak*r.size.y*0.8)
+		var p=r.position+Vector2(i,r.size.y/2)
+		draw_line(p-Vector2(0,height),p+Vector2(0,height),col,1.6)
+
+func inspector(x,bottom):
+	box(Rect2(x,60,290,bottom-60),PANEL,10)
+	x+=16
+	var c=current()
+	if not c or c.track:
+		label(x,86,240,"Audio channels",WHITE,18,true)
+		button(x,114,258,"+ Add channel",["newchannel"])
+		if channel>0:
+			var ch=doc.channels[channel-1]
+			label(x,178,250,ch.name,MINT,17,true)
+			button(x,201,124,"Rename",["rename"])
+			button(x+134,201,124,"Delete",["deletechannel"])
+			label(x,265,127,"Volume",SUB)
+			button(x+134,249,124,"%d %%"%ch.gain,["gain",channel])
+			button(x,295,258,"Unmute" if ch.mute else "Mute",["mute",channel])
+			if c:
+				label(x,365,250,"Selected clip",SUB)
+				label(x,391,258,c.id.get_file(),WHITE,15,true)
+				button(x,423,258,"Move to this channel",["route"])
+		return
+	label(x,85,158,"Animation",WHITE,18,true)
+	var k=key_at(c)
+	button(x+153,70,105,("− Key" if c.keys.size()>1 else "Reset key") if k else "+ Key",["key"],true,30)
+	var p=pose(c,time-c.start)
+	for i in 5:
+		var y=116+i*33
+		label(x,y+13,118,LABELS[i],SUB)
+		button(x+124,y,106,"%.1f%s"%[p[i],[" px"," px"," %","°"," %"][i]],["field",i],false,27)
+		diamond(Vector2(x+247,y+13),MINT if k else SUB,6)
+		hit(Rect2(x+233,y,27,27),["key"])
+	draw_line(Vector2(x,290),Vector2(x+258,290),LINE)
+	label(x,313,130,"Outgoing curve",WHITE,14,true)
+	var active=c.keys[0]
+	for a in c.keys:
+		if a.at<=time-c.start+0.0001: active=a
+	button(x+134,299,124,EASE[int(active.ease)]+"   ›",["ease",active],false,28)
+	var graph=Rect2(x,336,258,78)
+	box(graph,DARK)
+	for i in range(1,4):
+		draw_line(Vector2(x+i*64.5,336),Vector2(x+i*64.5,414),LINE)
+	var last=Vector2(x+6,407)
+	for i in range(1,101):
+		var next=Vector2(x+6+246*i/100.0,407-64*curve(active,i/100.0))
+		draw_line(last,next,MINT,2,true)
+		last=next
+	for i in 2:
+		var pt=Vector2(x+6+82*(i+1),407-64*active.curve[i])
+		draw_circle(pt,5,WHITE if active.ease==5 else SUB)
+	hit(graph,["curve",active,x])
+	label(x,443,110,"Transition in",WHITE,14,true)
+	button(x+116,428,142,FX[int(c.fx)]+"   ›",["fx"],false,30)
+	label(x,482,118,"Duration",SUB)
+	button(x+116,467,142,"%.2f s"%c.fade,["fade"],false,30)
+	label(x,517,260,"Drag values or curve handles to edit",SUB,12)
+
+func timeline(top):
+	var w=size.x
+	var y=top+8
+	box(Rect2(10,y,w-20,305),PANEL,10)
+	label(26,y+25,112,"Timeline",WHITE,17,true)
+	button(164,y+10,76,"Split",["split"],false,29)
+	button(248,y+10,80,"Delete",["delete"],false,29)
+	button(336,y+10,126,"+ Channel",["newchannel"],false,29)
+	label(486,y+25,470,"Drag clips to move  ·  Drag edges to trim  ·  Space to play",SUB,13)
+	button(w-197,y+10,40,"−",["zoom",0.8],false,29)
+	label(w-153,y+25,77,"%d%%"%roundi(zoom/78*100),SUB,13,true,1)
+	button(w-73,y+10,40,"+",["zoom",1.25],false,29)
+	var left=174
+	var end=w-22
+	hit(Rect2(left,y+46,end-left,247),["seek"])
+	var step=1 if zoom>=54 else (2 if zoom>=27 else 5)
+	for i in range(ceili(scroll*4/step),ceili((scroll+(end-left)/zoom)*4/step)):
+		var px=left+(i*step/4.0-scroll)*zoom
+		draw_line(Vector2(px,y+74),Vector2(px,y+(65 if i%4==0 else 70)),SUB)
+		if i%4==0: label(px+4,y+58,mini(55,end-px),"%02d:%02d"%[i*step/240,(i*step/4)%60],SUB,12)
+	label(26,y+59,140,"Channels",SUB,12,true)
+	for j in 3:
+		var track=0 if j==0 else j+row
+		var ty=y+80+(0 if j==0 else 87+(j-1)*64)
+		var height=79 if j==0 else 56
+		box(Rect2(left,ty,end-left,height),DARK)
+		if track>doc.channels.size(): continue
+		if not track:
+			label(26,ty+39,138,"V1     Video",WHITE,14,true)
+		else:
+			var ch=doc.channels[track-1]
+			label(26,ty+28,102,"A%d   %s"%[track,ch.name],MINT if track==channel else WHITE,14,true)
+			hit(Rect2(16,ty,111,height),["channel",track])
+			button(130,ty+14,34,"M",["mute",track],ch.mute,28)
+		for i in doc.clips.size():
+			var c=doc.clips[i]
+			if c.track!=track: continue
+			var start=left+(c.start-scroll)*zoom
+			var a=maxf(left,start)
+			var b=minf(end,start+c.len*zoom)
+			if b<=a: continue
+			var rect=Rect2(a,ty,b-a,height)
+			var accent=MINT if track else Color("b9afff")
+			box(rect,Color("164841") if track else Color("50458c"),5)
+			hit(rect,["clip",i,start,start+c.len*zoom])
+			var asset=assets[c.id]
+			if track:
+				wave(asset,Rect2(a,ty+19,b-a,34),Color("56c6b4"),c.trim+(a-start)/zoom,(b-a)/zoom)
+			else:
+				var tiles=maxi(1,roundi((b-a-6)/78))
+				var tw=maxf(0,(b-a-6)/tiles)
+				for tile in tiles:
+					draw_texture_rect(asset.get("thumb",asset.tex),Rect2(a+3+tile*tw,ty+23,tw,40),false)
+				if c.fx:
+					var width=minf(b,start+c.fade*zoom)-a
+					if width>0:
+						draw_colored_polygon(PackedVector2Array([Vector2(a,ty+23),Vector2(a+width,ty+23),Vector2(a,ty+63)]),Color(0.75,0.71,1,0.7))
+			if b-a>25: label(a+8,ty+12,b-a-14,c.id.get_file().get_basename(),WHITE,12,true)
+			if selected==i: draw_rect(rect.grow(-1),accent,false,2)
+		if track==0:
+			for i in doc.clips.size():
+				var c=doc.clips[i]
+				if c.track: continue
+				for k in c.keys:
+					if k.at<0 or k.at>c.len: continue
+					var kx=left+(c.start+k.at-scroll)*zoom
+					if kx<left or kx>end: continue
+					var pos=Vector2(maxf(left+5,kx),ty+70)
+					diamond(pos,MINT if selected==i else WHITE)
+					hit(Rect2(pos-Vector2(7,8),Vector2(14,16)),["diamond",i,k])
+	var play=left+(time-scroll)*zoom
+	if play>=left and play<=end:
+		draw_line(Vector2(play,y+62),Vector2(play,y+293),MINT,2)
+		draw_colored_polygon(PackedVector2Array([Vector2(play-6,y+48),Vector2(play+6,y+48),Vector2(play+6,y+60),Vector2(play,y+66),Vector2(play-6,y+60)]),MINT)
+
+func _input(e):
+	if busy or dialog.visible or prompt_box.visible: return
+	if e is InputEventKey and e.pressed and not e.echo:
+		match e.keycode:
+			KEY_SPACE: action(["play"],Vector2.ZERO)
+			KEY_LEFT: action(["step",-1],Vector2.ZERO)
+			KEY_RIGHT: action(["step",1],Vector2.ZERO)
+			KEY_DELETE,KEY_BACKSPACE: action(["delete"],Vector2.ZERO)
+			KEY_K: action(["key"],Vector2.ZERO)
+			KEY_S: action(["Save" if e.is_command_or_control_pressed() else "split"],Vector2.ZERO)
+			KEY_Z: if e.is_command_or_control_pressed(): action(["Redo" if e.shift_pressed else "Undo"],Vector2.ZERO)
+	if e is InputEventMouseMotion:
+		if drag.size(): motion(e.position)
+		queue_redraw()
+	if e is InputEventMouseButton:
+		if not e.pressed: drag=[]; return
+		if e.button_index in [4,5,6,7]:
+			var delta=1 if e.button_index in [5,7] else -1
+			if e.position.y<size.y-324: media_row+=delta
+			elif e.position.x<174: row=clampi(row+delta,0,maxi(0,doc.channels.size()-2))
+			else: scroll=clampf(scroll+delta*80/zoom,0,duration())
+			queue_redraw()
+		elif e.button_index==1:
+			for i in range(hits.size()-1,-1,-1):
+				if hits[i][0].has_point(e.position):
+					action(hits[i][1],e.position)
+					break
+
+func action(a,p):
+	var c=current()
+	if c and not c.track and a[0] in ["field","key","curve","ease"]:
+		if time<c.start or time>=c.start+c.len:
+			seek(clampf(time,c.start,c.start+c.len-1.0/FPS))
+	if playing and a[0]!="play": toggle(); seek(time)
+	if a[0]=="play" and playing: time=round(time*FPS)/FPS
+	status=""
+	match a[0]:
+		"play": toggle()
+		"step": seek(clampf(time+a[1]/24.0,0,duration()))
+		"seek": drag=["seek"]; motion(p)
+		"zoom":
+			zoom=clampf(zoom*a[1],12,450)
+			scroll=maxf(0,time-(size.x-200)/zoom*0.4)
+		"Undo": restore(history,future)
+		"Redo": restore(future,history)
+		"New":
+			checkpoint()
+			doc={"title":"Untitled","clips":[],"channels":[],"media":[]}
+			new_channel("Audio 1")
+			time=0; scroll=0; selected=-1
+			rebuild()
+		"title": ask("Project title",doc.title,func(s): checkpoint(); doc.title=s)
+		"Import","Open","Save","Export": browse(a[0])
+		"add": checkpoint(); add_clip(a[1])
+		"newchannel": ask("Add audio channel","Audio "+str(doc.channels.size()+1),func(s): checkpoint(); new_channel(s); selected=-1)
+		"rename": ask("Channel name",doc.channels[channel-1].name,func(s): checkpoint(); doc.channels[channel-1].name=s)
+		"deletechannel": delete_channel()
+		"channel":
+			channel=a[1]
+			if c and not c.track: selected=-1
+		"mute":
+			checkpoint()
+			var ch=doc.channels[a[1]-1]
+			ch.mute=!ch.mute
+		"route":
+			if c and c.track:
+				checkpoint(); c.track=channel; rebuild()
+		"gain": checkpoint(); drag=["gain",p.x,doc.channels[channel-1].gain]
+		"split": cut()
+		"delete":
+			if c: checkpoint(); doc.clips.remove_at(selected); selected=-1; rebuild()
+		"clip":
+			selected=a[1]; c=current()
+			if c.track: channel=int(c.track)
+			var mode="move"
+			if absf(p.x-a[2])<7: mode="left"
+			elif absf(p.x-a[3])<7: mode="right"
+			checkpoint()
+			drag=[mode,p.x,c.duplicate(true)]
+			seek(clampf(scroll+(p.x-174)/zoom,c.start,c.start+c.len-1.0/FPS))
+		"diamond":
+			selected=a[1]
+			checkpoint()
+			seek(current().start+a[2].at)
+			drag=["diamond",a[2],p.x,a[2].at]
+		"key":
+			if c and not c.track:
+				checkpoint()
+				var k=key_at(c)
+				if k and c.keys.size()>1: c.keys.erase(k)
+				elif not k: key_at(c,true)
+				else: k.v=[0,0,100,0,100]
+		"field":
+			checkpoint()
+			var k=key_at(c,true)
+			drag=["field",p.x,k,a[1],k.v[a[1]]]
+		"ease": checkpoint(); a[1].ease=(int(a[1].ease)+1)%EASE.size()
+		"curve":
+			checkpoint(); a[1].ease=5; drag=["curve",a[1],0 if p.x<a[2]+129 else 1]; motion(p)
+		"fx": checkpoint(); c.fx=(int(c.fx)+1)%FX.size()
+		"fade": checkpoint(); drag=["fade",p.x,c.fade]
+	refresh()
+
+func motion(p):
+	var c=current()
+	match drag[0]:
+		"seek": seek(clampf(scroll+(p.x-174)/zoom,0,duration()))
+		"curve": drag[1].curve[drag[2]]=clampf((407-p.y)/64,0,1)
+		"gain": doc.channels[channel-1].gain=clampf(drag[2]+p.x-drag[1],0,200)
+		"fade": c.fade=clampf(drag[2]+(p.x-drag[1])/60,0.05,c.len)
+		"field":
+			var i=drag[3]
+			drag[2].v[i]=clampf(drag[4]+p.x-drag[1],[-1920,-1080,1,-720,0][i],[1920,1080,500,720,100][i])
+		"diamond":
+			var t=clampf(drag[3]+round((p.x-drag[2])/zoom*FPS)/FPS,0,c.len)
+			for k in c.keys:
+				if not is_same(k,drag[1]) and absf(k.at-t)<0.04: return
+			drag[1].at=t
+			c.keys.sort_custom(func(a,b): return a.at<b.at)
+			seek(c.start+t)
+		"move","left","right":
+			var base=drag[2]
+			var dt=round((p.x-drag[1])/zoom*FPS)/FPS
+			if drag[0]=="move":
+				c.start=maxf(0,base.start+dt)
+				if c.track and p.y>=size.y-149:
+					var target=row+(1 if p.y<size.y-87 else 2)
+					if target<=doc.channels.size(): c.track=target; channel=target
+			elif drag[0]=="left":
+				dt=clampf(dt,-minf(base.start,base.trim),base.len-1.0/FPS)
+				c.start=base.start+dt
+				c.trim=base.trim+dt
+				c.len=base.len-dt
+				c.keys=base.keys.duplicate(true)
+				for k in c.keys: k.at-=dt
+			else:
+				var limit=assets[c.id].len-c.trim if assets[c.id].has("dir") or c.track else 3600
+				c.len=clampf(base.len+dt,1.0/FPS,limit)
+	refresh()
+
+func test_editor():
+	await get_tree().process_frame
+	await RenderingServer.frame_post_draw
+	get_viewport().get_texture().get_image().save_png("/tmp/framebay.png")
+	assert(duration()==12)
+	seek(2)
+	action(["field",0],Vector2.ZERO)
+	motion(Vector2(70,0))
+	assert(pose(current(),2)[0]>60)
+	cut()
+	assert(doc.clips.size()==4)
+	restore(history,future)
+	restore(history,future)
+	assert(doc.clips.size()==3)
+	new_channel("Test")
+	delete_channel()
+	assert(doc.channels.size()==2)
+	doc.clips[0].len=1
+	doc.clips[1].start=0.5
+	doc.clips[1].len=1
+	doc.clips[2].len=1.5
+	var path=ProjectSettings.globalize_path("user://framebay-test.mp4")
+	await export_movie(path)
+	while busy: await get_tree().process_frame
+	print(status)
+	browse("Import")
+	dialog.hide()
+	file_chosen(path)
+	while busy: await get_tree().process_frame
+	assert(assets.has(path))
+	assert(assets[path].has("soundtrack"))
+	assert(assets[path].len==1.5)
+	var project_path=ProjectSettings.globalize_path("user://test.framebay")
+	browse("Save")
+	dialog.hide()
+	file_chosen(project_path)
+	action(["New"],Vector2.ZERO)
+	assets.erase(path)
+	browse("Open")
+	dialog.hide()
+	file_chosen(project_path)
+	while busy: await get_tree().process_frame
+	assert(doc.clips.size()==5)
+	seek(2)
+	await RenderingServer.frame_post_draw
+	print("Round trip OK")
+	get_tree().quit()
+
+func _exit_tree():
+	if worker.is_started(): worker.wait_to_finish()
