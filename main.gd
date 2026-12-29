@@ -23,7 +23,7 @@ const WHITE=Color("edf0f6")
 const LINE=Color("2c303b")
 const PANEL=Color("191c24")
 const DARK=Color("101218")
-var doc={"layers":[true,true],"fps":24,"resolution":2,"clips":[],"media":[],"channels":[],"title":"Alpine dusk"}
+var doc={"titles":[],"layers":[true,true],"fps":24,"resolution":2,"clips":[],"media":[],"channels":[],"title":"Alpine dusk"}
 var assets={}
 var players=[]
 var time=0.0
@@ -52,6 +52,124 @@ var entry=LineEdit.new()
 var on_name:Callable
 var testing=false
 
+var text_lane=0
+var text_row=0
+var text_dialog=ConfirmationDialog.new()
+var wording=TextEdit.new()
+var family=OptionButton.new()
+var point_size=SpinBox.new()
+var ink=ColorPickerButton.new()
+var destination=OptionButton.new()
+var editing_text=false
+var typefaces={}
+var preview_rect=Rect2()
+var pending_text_delete=-1
+
+func typeface(name_string):
+	if not typefaces.has(name_string):
+		var face=SystemFont.new()
+		face.font_names=[name_string,"Arial","DejaVu Sans"]
+		typefaces[name_string]=face
+	return typefaces[name_string]
+
+func setup_text():
+	add_child(text_dialog)
+	text_dialog.title="Text clip"
+	text_dialog.ok_button_text="Apply"
+	text_dialog.confirmed.connect(apply_text)
+	var stack=VBoxContainer.new()
+	text_dialog.add_child(stack)
+	stack.custom_minimum_size.x=460
+	stack.add_theme_constant_override("separation",9)
+	wording.custom_minimum_size.y=112
+	wording.placeholder_text="Enter a title or caption"
+	wording.text_changed.connect(func(): text_dialog.get_ok_button().disabled=wording.text.strip_edges().is_empty())
+	stack.add_child(wording)
+	var names=OS.get_system_fonts()
+	names.sort()
+	for face in names: family.add_item(face)
+	if names.is_empty(): family.add_item("Arial")
+	family.fit_to_longest_item=false
+	family.item_selected.connect(func(_index): update_sample())
+	point_size.min_value=4
+	point_size.max_value=400
+	point_size.step=0.1
+	ink.edit_alpha=false
+	ink.color_changed.connect(func(_colour): update_sample())
+	for pair in [["Font",family],["Size at playhead",point_size],["Colour at playhead",ink],["Text track",destination]]:
+		var line=HBoxContainer.new()
+		stack.add_child(line)
+		var caption=Label.new()
+		caption.text=pair[0]
+		caption.custom_minimum_size.x=170
+		line.add_child(caption)
+		pair[1].size_flags_horizontal=Control.SIZE_EXPAND_FILL
+		line.add_child(pair[1])
+
+func update_sample():
+	wording.add_theme_font_override("font",typeface(family.text))
+	wording.add_theme_font_size_override("font_size",24)
+	wording.add_theme_color_override("font_color",ink.color)
+
+func open_text(edit):
+	editing_text=edit
+	var c=current() if edit else null
+	var values=pose(c,time-c.start) if edit else [0,0,100,0,100,54,1,1,1]
+	wording.text=c.text if edit else "Your title"
+	text_dialog.get_ok_button().disabled=false
+	var face=c.family if edit else "Helvetica Neue"
+	family.select(0)
+	for i in family.item_count:
+		if family.get_item_text(i)==face: family.select(i); break
+	point_size.value=values[5]
+	ink.color=Color(values[6],values[7],values[8])
+	destination.clear()
+	for i in doc.titles.size(): destination.add_item("T%d"%(i+1))
+	destination.add_item("+ New text track")
+	destination.select(int(c.layer) if edit else text_lane)
+	update_sample()
+	text_dialog.popup_centered()
+	wording.grab_focus()
+	wording.select_all()
+
+func target_text(index):
+	text_lane=clampi(index,0,maxi(0,doc.titles.size()-1))
+	text_row=clampi(text_row,maxi(0,text_lane-1),mini(text_lane,maxi(0,doc.titles.size()-2)))
+
+func apply_text():
+	if wording.text.strip_edges().is_empty(): return
+	checkpoint()
+	if destination.selected==doc.titles.size(): doc.titles.append(true)
+	target_text(destination.selected)
+	var c=current()
+	if not editing_text:
+		c={"id":"","track":0,"start":time,"len":3.0,"trim":0.0,"fx":0,"fade":1.0,"keys":[{"at":0.0,"v":[0,0,100,0,100,54,1,1,1],"ease":3,"curve":[0.2,0.8]}]}
+		selected=doc.clips.size()
+		doc.clips.append(c)
+	c.layer=text_lane
+	c.text=wording.text
+	c.family=family.text
+	var v=pose(c,time-c.start)
+	if not editing_text or absf(v[5]-point_size.value)>0.051 or not Color(v[6],v[7],v[8]).is_equal_approx(ink.color):
+		var k=key_at(c,true)
+		k.v[5]=point_size.value
+		k.v[6]=ink.color.r
+		k.v[7]=ink.color.g
+		k.v[8]=ink.color.b
+	rebuild()
+
+func remove_text_lane(index):
+	checkpoint()
+	doc.titles.remove_at(index)
+	for i in range(doc.clips.size()-1,-1,-1):
+		var c=doc.clips[i]
+		if not c.has("text"): continue
+		if c.layer==index: doc.clips.remove_at(i)
+		elif c.layer>index: c.layer-=1
+	selected=-1
+	rebuild()
+
+
 func _ready():
 	get_window().min_size=Vector2i(960,610)
 	font.font_names=["Helvetica Neue","Arial","DejaVu Sans"]
@@ -64,6 +182,7 @@ func _ready():
 	view.render_target_update_mode=SubViewport.UPDATE_ALWAYS
 	view.add_child(stage)
 	stage.editor=self
+	setup_text()
 	setup_settings()
 	add_child(dialog)
 	dialog.access=FileDialog.ACCESS_FILESYSTEM
@@ -124,12 +243,15 @@ func select_layer(index):
 	video_row=clampi(video_row,maxi(0,layer-1),mini(layer,maxi(0,doc.layers.size()-2)))
 
 func remove_layer():
+	if pending_text_delete>=0:
+		remove_text_lane(pending_text_delete)
+		return
 	if doc.layers.size()==1: return
 	checkpoint()
 	doc.layers.remove_at(layer)
 	for i in range(doc.clips.size()-1,-1,-1):
 		var c=doc.clips[i]
-		if c.track: continue
+		if c.track or c.has("text"): continue
 		if c.layer==layer: doc.clips.remove_at(i)
 		elif c.layer>layer: c.layer-=1
 	selected=-1
@@ -154,7 +276,7 @@ func pose(c,t):
 		if t<b.at:
 			var v=[]
 			var f=curve(a,(t-a.at)/(b.at-a.at))
-			for j in 5: v.append(lerpf(a.v[j],b.v[j],f))
+			for j in a.v.size(): v.append(lerpf(a.v[j],b.v[j],f))
 			return v
 		a=b
 	return a.v.duplicate()
@@ -234,6 +356,7 @@ func restore(src,dst):
 	rebuild()
 
 func rebuild():
+	target_text(text_lane)
 	select_layer(layer)
 	for p in players: p.stop(); p.queue_free()
 	players.clear()
@@ -345,13 +468,15 @@ func file_chosen(path):
 
 func valid_project(project):
 	if not project is Dictionary or not project.has_all(["title","media","channels","clips"]): return false
+	if not project.has("titles"): project.titles=[]
+	if not project.titles is Array: return false
 	if not project.has("layers"): project.layers=[true]
 	if not project.has("fps"): project.fps=24
 	if not project.has("resolution"): project.resolution=2
 	if not project.layers is Array or project.layers.is_empty(): return false
 	if typeof(project.fps) not in [TYPE_FLOAT,TYPE_INT] or project.fps!=int(project.fps) or int(project.fps) not in RATES: return false
 	if typeof(project.resolution) not in [TYPE_FLOAT,TYPE_INT] or project.resolution<0 or project.resolution>=SIZES.size(): return false
-	for enabled in project.layers:
+	for enabled in project.layers+project.titles:
 		if not enabled is bool: return false
 	if not project.title is String or not project.clips is Array or not project.channels is Array or not project.media is Array: return false
 	for id in project.media:
@@ -361,13 +486,19 @@ func valid_project(project):
 	for c in project.clips:
 		if not c is Dictionary or not c.has_all(["start","len","trim","track","keys","id","fx","fade"]): return false
 		if not c.has("layer"): c.layer=0
-		if typeof(c.layer) not in [TYPE_FLOAT,TYPE_INT] or c.layer!=int(c.layer) or c.layer<0 or c.layer>=project.layers.size(): return false
+		var is_text=c.has("text")
+		if is_text and (not c.text is String or not c.get("family") is String or c.track!=0): return false
+		var lanes=project.titles if is_text else project.layers
+		if typeof(c.layer) not in [TYPE_FLOAT,TYPE_INT] or c.layer!=int(c.layer) or c.layer<0 or c.layer>=lanes.size(): return false
 		if not c.track is float or c.track<0 or c.track>project.channels.size() or c.track!=int(c.track): return false
 		if not c.fx is float or c.fx<0 or c.fx>=FX.size() or not c.id is String: return false
 		if not c.keys is Array or c.keys.is_empty(): return false
 		for k in c.keys:
 			if not k is Dictionary or not k.has_all(["at","v","ease","curve"]): return false
-			if not k.v is Array or k.v.size()!=5 or not k.curve is Array or k.curve.size()!=2: return false
+			if not k.v is Array or k.v.size()!=(9 if is_text else 5) or not k.curve is Array or k.curve.size()!=2: return false
+			for value in k.v:
+				if typeof(value) not in [TYPE_FLOAT,TYPE_INT]: return false
+			if is_text and (k.v[5]<4 or k.v[5]>400): return false
 			if not k.ease is float or k.ease<0 or k.ease>=EASE.size(): return false
 	return true
 
@@ -376,6 +507,7 @@ func finish_load(ok,project,path):
 	busy=false
 	if project:
 		for c in project.clips:
+			if c.has("text"): continue
 			if not assets.has(c.id) or assets[c.id].audio!=(c.track>0): ok=false
 	if not ok: status="Missing media or decode failed. Check FFmpeg."; refresh(); return
 	checkpoint()
@@ -394,7 +526,7 @@ func add_clip(id):
 	var start=time if a.audio else 0.0
 	if not a.audio:
 		for c in doc.clips:
-			if c.track==0 and c.layer==layer: start=maxf(start,c.start+c.len)
+			if not c.has("text") and c.track==0 and c.layer==layer: start=maxf(start,c.start+c.len)
 	if a.audio or a.has("soundtrack"):
 		if not channel: new_channel("Audio")
 		row=maxi(0,channel-2)
@@ -431,7 +563,7 @@ func export_movie(path):
 	var dims=SIZES[int(doc.resolution)]
 	var jobs={}
 	for c in doc.clips:
-		if c.track or not doc.layers[int(c.layer)] or not assets[c.id].has("dir"): continue
+		if c.has("text") or c.track or not doc.layers[int(c.layer)] or not assets[c.id].has("dir"): continue
 		if not jobs.has(c.id):
 			jobs[c.id]={"prefix":dir+"/src%d_"%jobs.size(),"count":0,"index":0,"end_time":0.0}
 		jobs[c.id].end_time=maxf(jobs[c.id].end_time,c.trim+c.len)
@@ -593,7 +725,9 @@ func _draw():
 	label(right-200,85,172,"Output   %dp   /   %d fps"%[SIZES[int(doc.resolution)].y,fps],SUB,13,false,2)
 	var pw=minf(right-302,(bottom-164)*16/9)
 	var center=(right+254)/2
-	draw_texture_rect(view.get_texture(),Rect2(center-pw/2,106+(bottom-164-pw*9/16)/2,pw,pw*9/16),false)
+	preview_rect=Rect2(center-pw/2,106+(bottom-164-pw*9/16)/2,pw,pw*9/16)
+	draw_texture_rect(view.get_texture(),preview_rect,false)
+	if current() and current().has("text"): hit(preview_rect,["position"])
 	label(280,bottom-28,125,stamp(time),MINT,15,true)
 	button(center-102,bottom-44,49,"−1f",["step",-1])
 	button(center-45,bottom-44,90,"Pause" if playing else "Play",["play"],true)
@@ -633,7 +767,7 @@ func inspector(x,bottom):
 				label(x,391,258,c.id.get_file(),WHITE,15,true)
 				button(x,423,258,"Move to this channel",["route"])
 		return
-	label(x,85,158,"Animation",WHITE,18,true)
+	label(x,85,158,"Text animation" if c.has("text") else "Animation",WHITE,18,true)
 	var k=key_at(c)
 	button(x+153,70,105,("− Key" if c.keys.size()>1 else "Reset key") if k else "+ Key",["key"],true,30)
 	var p=pose(c,time-c.start)
@@ -662,11 +796,25 @@ func inspector(x,bottom):
 		var pt=Vector2(x+6+82*(i+1),407-64*active.curve[i])
 		draw_circle(pt,5,WHITE if active.ease==5 else SUB)
 	hit(graph,["curve",active,x])
+	if c.has("text"):
+		button(x,428,258,"Edit text & font",["edittext"],true,30)
+		label(x,482,126,c.family,SUB,13)
+		button(x+128,467,76,"%.1f px"%p[5],["field",5],false,30)
+		box(Rect2(x+212,467,46,30),Color(p[6],p[7],p[8]))
+		hit(Rect2(x+212,467,46,30),["edittext"])
+		label(x,517,260,"Drag in preview to position text",SUB,12)
+		return
 	label(x,443,110,"Transition in",WHITE,14,true)
 	button(x+116,428,142,FX[int(c.fx)]+"   ›",["fx"],false,30)
 	label(x,482,118,"Duration",SUB)
 	button(x+116,467,142,"%.2f s"%c.fade,["fade"],false,30)
 	label(x,517,260,"Drag values or curve handles to edit",SUB,12)
+
+func title_rows():
+	return mini(doc.titles.size(),2)
+
+func lane_height():
+	return 216.0/(4+title_rows())
 
 func timeline(top):
 	var w=size.x
@@ -677,7 +825,8 @@ func timeline(top):
 	button(248,y+10,80,"Delete",["delete"],false,29)
 	button(336,y+10,112,"+ Video",["newvideo"],false,29)
 	button(456,y+10,112,"+ Audio",["newchannel"],false,29)
-	label(592,y+25,470,"Drag clips to move  ·  Drag edges to trim  ·  Space to play",SUB,13)
+	button(576,y+10,106,"+ Text",["newtext"],false,29)
+	label(700,y+25,470,"Drag clips to move  ·  Drag edges to trim  ·  Space to play",SUB,13)
 	button(w-197,y+10,40,"−",["zoom",0.8],false,29)
 	label(w-153,y+25,77,"%d%%"%roundi(zoom/78*100),SUB,13,true,1)
 	button(w-73,y+10,40,"+",["zoom",1.25],false,29)
@@ -690,60 +839,70 @@ func timeline(top):
 		draw_line(Vector2(px,y+74),Vector2(px,y+(65 if i%4==0 else 70)),SUB)
 		if i%4==0: label(px+4,y+58,mini(55,end-px),"%02d:%02d"%[i*step/240,(i*step/4)%60],SUB,12)
 	label(26,y+59,140,"Tracks",SUB,12,true)
-	for j in 4:
+	var spacing=lane_height()
+	for j in range(-title_rows(),4):
+		var is_text=j<0
 		var track=0 if j<2 else j-1+row
-		var lane=video_row+1-j
-		var ty=y+80+j*54
-		var height=49
+		var lane=text_row-1-j if is_text else video_row+1-j
+		var ty=y+80+(j+title_rows())*spacing
+		var height=spacing-4
 		box(Rect2(left,ty,end-left,height),DARK)
 		if track>doc.channels.size(): continue
-		if not track:
+		if is_text:
+			if lane==text_lane: box(Rect2(17,ty,146,height),Color("4b352b"))
+			label(25,ty+height/2,69,"T%d  Text"%(lane+1),Color("ffbe8f"),13,true)
+			hit(Rect2(17,ty,77,height),["textlane",lane])
+			button(94,ty+height/2-13,42,"Hide" if doc.titles[lane] else "Show",["textvisible",lane],not doc.titles[lane],26)
+			button(139,ty+height/2-13,24,"×",["removetext",lane],false,26)
+		elif not track:
 			if lane>=doc.layers.size(): continue
 			var active=lane==layer
 			if active: box(Rect2(17,ty,146,height),Color("31304b"))
-			label(25,ty+24,69,"V%d  Video"%(lane+1),Color("c6bbff") if active else WHITE,13,true)
+			label(25,ty+height/2,69,"V%d  Video"%(lane+1),Color("c6bbff") if active else WHITE,13,true)
 			hit(Rect2(17,ty,77,height),["layer",lane])
-			button(94,ty+11,42,"Hide" if doc.layers[lane] else "Show",["visible",lane],not doc.layers[lane],27)
-			if doc.layers.size()>1: button(139,ty+11,24,"×",["removevideo",lane],false,27)
+			button(94,ty+height/2-13,42,"Hide" if doc.layers[lane] else "Show",["visible",lane],not doc.layers[lane],27)
+			if doc.layers.size()>1: button(139,ty+height/2-13,24,"×",["removevideo",lane],false,27)
 		else:
 			var ch=doc.channels[track-1]
-			label(26,ty+24,102,"A%d   %s"%[track,ch.name],MINT if track==channel else WHITE,14,true)
+			label(26,ty+height/2,102,"A%d   %s"%[track,ch.name],MINT if track==channel else WHITE,14,true)
 			hit(Rect2(16,ty,111,height),["channel",track])
-			button(130,ty+10,34,"M",["mute",track],ch.mute,28)
+			button(130,ty+height/2-14,34,"M",["mute",track],ch.mute,28)
 		for i in doc.clips.size():
 			var c=doc.clips[i]
-			if c.track!=track or (not track and c.layer!=lane): continue
+			if c.has("text")!=is_text or c.track!=track or (not track and c.layer!=lane): continue
 			var start=left+(c.start-scroll)*zoom
 			var a=maxf(left,start)
 			var b=minf(end,start+c.len*zoom)
 			if b<=a: continue
 			var rect=Rect2(a,ty,b-a,height)
-			var accent=MINT if track else Color("b9afff")
-			box(rect,Color("164841") if track else Color("50458c"),5)
+			var accent=Color("ffc08e") if is_text else (MINT if track else Color("b9afff"))
+			box(rect,Color("804829") if is_text else (Color("164841") if track else Color("50458c")),5)
 			hit(rect,["clip",i,start,start+c.len*zoom])
-			var asset=assets[c.id]
-			if track:
-				wave(asset,Rect2(a,ty+18,b-a,28),Color("56c6b4"),c.trim+(a-start)/zoom,(b-a)/zoom)
+			var asset=assets.get(c.id)
+			if is_text:
+				if b-a>25: label(a+8,ty+11,b-a-14,c.text.get_slice("\n",0),WHITE,13,true)
+			elif track:
+				wave(asset,Rect2(a,ty+17,b-a,height-18),Color("56c6b4"),c.trim+(a-start)/zoom,(b-a)/zoom)
 			else:
 				var tiles=maxi(1,roundi((b-a-6)/78))
 				var tw=maxf(0,(b-a-6)/tiles)
 				for tile in tiles:
-					draw_texture_rect(asset.get("thumb",asset.tex),Rect2(a+3+tile*tw,ty+19,tw,26),false)
+					draw_texture_rect(asset.get("thumb",asset.tex),Rect2(a+3+tile*tw,ty+17,tw,height-20),false)
 				if c.fx:
 					var width=minf(b,start+c.fade*zoom)-a
 					if width>0:
-						draw_colored_polygon(PackedVector2Array([Vector2(a,ty+19),Vector2(a+width,ty+19),Vector2(a,ty+45)]),Color(0.75,0.71,1,0.7))
-			if b-a>25: label(a+8,ty+10,b-a-14,c.id.get_file().get_basename(),WHITE,12,true)
+						draw_colored_polygon(PackedVector2Array([Vector2(a,ty+19),Vector2(a+width,ty+19),Vector2(a,ty+height-3)]),Color(0.75,0.71,1,0.7))
+			if not is_text and b-a>25: label(a+8,ty+10,b-a-14,c.id.get_file().get_basename(),WHITE,12,true)
 			if selected==i: draw_rect(rect.grow(-1),accent,false,2)
 		if track==0:
 			for i in doc.clips.size():
 				var c=doc.clips[i]
-				if c.track or c.layer!=lane: continue
+				if c.has("text")!=is_text or c.track or c.layer!=lane: continue
 				for k in c.keys:
 					if k.at<0 or k.at>c.len: continue
 					var kx=left+(c.start+k.at-scroll)*zoom
 					if kx<left or kx>end: continue
-					var pos=Vector2(maxf(left+5,kx),ty+41)
+					var pos=Vector2(maxf(left+5,kx),ty+height-7)
 					diamond(pos,MINT if selected==i else WHITE)
 					hit(Rect2(pos-Vector2(7,8),Vector2(14,16)),["diamond",i,k])
 	var play=left+(time-scroll)*zoom
@@ -752,7 +911,7 @@ func timeline(top):
 		draw_colored_polygon(PackedVector2Array([Vector2(play-6,y+48),Vector2(play+6,y+48),Vector2(play+6,y+60),Vector2(play,y+66),Vector2(play-6,y+60)]),MINT)
 
 func _input(e):
-	if busy or settings.visible or confirm_delete.visible or dialog.visible or prompt_box.visible: return
+	if busy or text_dialog.visible or settings.visible or confirm_delete.visible or dialog.visible or prompt_box.visible: return
 	if e is InputEventKey and e.pressed and not e.echo:
 		match e.keycode:
 			KEY_SPACE: action(["play"],Vector2.ZERO)
@@ -770,7 +929,8 @@ func _input(e):
 		if e.button_index in [4,5,6,7]:
 			var delta=1 if e.button_index in [5,7] else -1
 			if e.position.y<size.y-324: media_row+=delta
-			elif e.position.x<174 and e.position.y<size.y-128: video_row=clampi(video_row-delta,0,maxi(0,doc.layers.size()-2))
+			elif e.position.x<174 and e.position.y<size.y-236+title_rows()*lane_height(): text_row=clampi(text_row-delta,0,maxi(0,doc.titles.size()-2))
+			elif e.position.x<174 and e.position.y<size.y-236+(title_rows()+2)*lane_height(): video_row=clampi(video_row-delta,0,maxi(0,doc.layers.size()-2))
 			elif e.position.x<174: row=clampi(row+delta,0,maxi(0,doc.channels.size()-2))
 			else: scroll=clampf(scroll+delta*80/zoom,0,duration())
 			queue_redraw()
@@ -782,7 +942,7 @@ func _input(e):
 
 func action(a,p):
 	var c=current()
-	if c and not c.track and a[0] in ["field","key","curve","ease"]:
+	if c and not c.track and a[0] in ["field","key","curve","ease","edittext","position"]:
 		if time<c.start or time>=c.start+c.len:
 			seek(clampf(time,c.start,c.start+c.len-1.0/float(fps)))
 	if playing and a[0]!="play": toggle(); seek(time)
@@ -799,7 +959,7 @@ func action(a,p):
 		"Redo": restore(future,history)
 		"New":
 			checkpoint()
-			doc={"layers":[true,true],"fps":24,"resolution":2,"title":"Untitled","clips":[],"channels":[],"media":[]}
+			doc={"titles":[],"layers":[true,true],"fps":24,"resolution":2,"title":"Untitled","clips":[],"channels":[],"media":[]}
 			new_channel("Audio 1")
 			time=0; scroll=0; layer=0; video_row=0; selected=-1
 			rebuild()
@@ -809,6 +969,21 @@ func action(a,p):
 			resolution.select(int(doc.resolution))
 			rate.select(RATES.find(fps))
 			settings.popup_centered()
+		"newtext": open_text(false)
+		"edittext": open_text(true)
+		"textlane": target_text(a[1])
+		"textvisible":
+			checkpoint()
+			doc.titles[a[1]]=not doc.titles[a[1]]
+		"removetext":
+			pending_text_delete=a[1]
+			confirm_delete.title="Remove text track"
+			confirm_delete.dialog_text="Remove T%d and all captions on it?"%(a[1]+1)
+			confirm_delete.popup_centered()
+		"position":
+			checkpoint()
+			var k=key_at(c,true)
+			drag=["position",p,k,Vector2(k.v[0],k.v[1])]
 		"layer": select_layer(a[1])
 		"visible":
 			checkpoint()
@@ -818,6 +993,8 @@ func action(a,p):
 			doc.layers.append(true)
 			select_layer(doc.layers.size()-1)
 		"removevideo":
+			pending_text_delete=-1
+			confirm_delete.title="Remove video track"
 			select_layer(a[1])
 			confirm_delete.dialog_text="Remove V%d and all clips on it?"%(layer+1)
 			confirm_delete.popup_centered()
@@ -842,6 +1019,7 @@ func action(a,p):
 		"clip":
 			selected=a[1]; c=current()
 			if c.track: channel=int(c.track)
+			elif c.has("text"): target_text(c.layer)
 			else: select_layer(c.layer)
 			var mode="move"
 			if absf(p.x-a[2])<7: mode="left"
@@ -851,7 +1029,8 @@ func action(a,p):
 			seek(clampf(scroll+(p.x-174)/zoom,c.start,c.start+c.len-1.0/float(fps)))
 		"diamond":
 			selected=a[1]
-			select_layer(current().layer)
+			if current().has("text"): target_text(current().layer)
+			else: select_layer(current().layer)
 			checkpoint()
 			seek(current().start+a[2].at,false)
 			drag=["diamond",a[2],p.x,a[2].at]
@@ -861,7 +1040,7 @@ func action(a,p):
 				var k=key_at(c)
 				if k and c.keys.size()>1: c.keys.erase(k)
 				elif not k: key_at(c,true)
-				else: k.v=[0,0,100,0,100]
+				else: k.v=[0,0,100,0,100]+k.v.slice(5)
 		"field":
 			checkpoint()
 			var k=key_at(c,true)
@@ -876,13 +1055,17 @@ func action(a,p):
 func motion(p):
 	var c=current()
 	match drag[0]:
+		"position":
+			var pos=drag[3]+(p-drag[1])*960.0/preview_rect.size.x
+			drag[2].v[0]=pos.x
+			drag[2].v[1]=pos.y
 		"seek": seek(clampf(scroll+(p.x-174)/zoom,0,duration()))
 		"curve": drag[1].curve[drag[2]]=clampf((407-p.y)/64,0,1)
 		"gain": doc.channels[channel-1].gain=clampf(drag[2]+p.x-drag[1],0,200)
 		"fade": c.fade=clampf(drag[2]+(p.x-drag[1])/60,0.05,c.len)
 		"field":
 			var i=drag[3]
-			drag[2].v[i]=clampf(drag[4]+p.x-drag[1],[-1920,-1080,1,-720,0][i],[1920,1080,500,720,100][i])
+			drag[2].v[i]=clampf(drag[4]+p.x-drag[1],[-1920,-1080,1,-720,0,4][i],[1920,1080,500,720,100,400][i])
 		"diamond":
 			var t=clampf(drag[3]+round((p.x-drag[2])/zoom*fps)/float(fps),0,c.len)
 			for k in c.keys:
@@ -895,8 +1078,12 @@ func motion(p):
 			var dt=round((p.x-drag[1])/zoom*fps)/float(fps)
 			if drag[0]=="move":
 				c.start=maxf(0,base.start+dt)
-				var slot=floori((p.y-size.y+236)/54)
-				if not c.track and slot in [0,1]:
+				var slot=floori((p.y-size.y+236)/lane_height())-title_rows()
+				if c.has("text"):
+					if slot>=-title_rows() and slot<0:
+						c.layer=text_row-1-slot
+						text_lane=c.layer
+				elif not c.track and slot in [0,1]:
 					var target=video_row+1-slot
 					if target<doc.layers.size(): c.layer=target; layer=target
 				if c.track and slot in [2,3]:
@@ -910,7 +1097,7 @@ func motion(p):
 				c.keys=base.keys.duplicate(true)
 				for k in c.keys: k.at-=dt
 			else:
-				var limit=assets[c.id].len-c.trim if assets[c.id].has("dir") or c.track else 3600
+				var limit=assets[c.id].len-c.trim if not c.has("text") and (assets[c.id].has("dir") or c.track) else 3600
 				c.len=clampf(base.len+dt,1.0/float(fps),limit)
 	refresh()
 
@@ -920,7 +1107,7 @@ func test_editor():
 	get_viewport().get_texture().get_image().save_png("/tmp/framebay.png")
 	assert(duration()==12)
 	var old=JSON.parse_string(JSON.stringify(doc))
-	for field in ["fps","resolution","layers"]: old.erase(field)
+	for field in ["fps","resolution","layers","titles"]: old.erase(field)
 	for c in old.clips: c.erase("layer")
 	assert(valid_project(old) and old.layers==[true] and old.clips[1].layer==0)
 	action(["clip",0,174,681],Vector2(252,size.y-160))
@@ -964,6 +1151,43 @@ func test_editor():
 	doc.clips[1].start=0.5
 	doc.clips[1].len=1
 	doc.clips[2].len=1.5
+	seek(0)
+	action(["newtext"],Vector2.ZERO)
+	wording.text="ALPINE DUSK"
+	ink.color=Color("fff3cd")
+	point_size.value=56
+	text_dialog.hide()
+	text_dialog.confirmed.emit()
+	var title=current()
+	assert(title.has("text") and title.family!="")
+	title.len=1.5
+	seek(1)
+	action(["position"],preview_rect.get_center())
+	motion(preview_rect.get_center()+Vector2(0,-70))
+	drag=[]
+	action(["edittext"],Vector2.ZERO)
+	point_size.value=72
+	ink.color=Color("ffcc77")
+	text_dialog.hide()
+	text_dialog.confirmed.emit()
+	assert(title.keys.size()==2 and pose(title,0.5)[5]==64 and pose(title,0.5)[1]<0)
+	assert(pose(title,0.5)[8]<0.8)
+	seek(0.5)
+	await RenderingServer.frame_post_draw
+	get_viewport().get_texture().get_image().save_png("/tmp/framebay-text.png")
+	var shown=view.get_texture().get_image().get_data()
+	action(["textvisible",0],Vector2.ZERO)
+	await RenderingServer.frame_post_draw
+	assert(shown!=view.get_texture().get_image().get_data())
+	action(["textvisible",0],Vector2.ZERO)
+	action(["newtext"],Vector2.ZERO)
+	destination.select(1)
+	text_dialog.hide()
+	text_dialog.confirmed.emit()
+	assert(doc.titles.size()==2)
+	remove_text_lane(1)
+	assert(doc.titles.size()==1)
+	print("Text layers, visibility, size, colour and motion OK")
 	var path=ProjectSettings.globalize_path("user://framebay-test.mp4")
 	await export_movie(path)
 	while busy: await get_tree().process_frame
@@ -985,7 +1209,8 @@ func test_editor():
 	dialog.hide()
 	file_chosen(project_path)
 	while busy: await get_tree().process_frame
-	assert(doc.clips.size()==5)
+	assert(doc.clips.size()==6)
+	assert(doc.clips[3].text==title.text and doc.clips[3].family==title.family and pose(doc.clips[3],0.5)[5]==64)
 	seek(2)
 	await RenderingServer.frame_post_draw
 	assert(fps==60 and doc.layers.size()==2 and doc.clips[1].layer==1)

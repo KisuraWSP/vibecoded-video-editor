@@ -12,10 +12,19 @@ Double-click **Launch Framebay.command** on this Mac, or import `project.godot` 
 - For a dissolve, slide or zoom, drag the incoming clip over the end of the previous one. Select the incoming clip, cycle **Transition in** and drag its duration in seconds. Match the overlap to the duration. An uncovered area shows black.
 - Click the project title to rename it. **Save** writes a .framebay file with local source references. Keep source files in place. **Export MP4** offers 540p, 720p, 1080p, 1440p and 2160p (4K) at 24, 25, 30, 50 or 60 fps. Choose the settings, click **Choose file…** and save the MP4. Save the project again to retain the settings. Output is H.264 with AAC when audio is present. The chosen frame rate also controls timeline stepping. Existing keyframes retain their timing.
 
+## Text tracks
+
+1. Move the playhead and click **+ Text**. Type one or more lines, choose an installed font, size and colour, then select an existing text lane or **+ New text track**. Click **Apply** to create a three-second clip. Drag its edges to change the duration.
+2. Select the text clip and drag in the preview to position it. Move the playhead and drag again to animate it. Position, scale, rotation, opacity, font size and colour share one keyframe. Use the curve controls to ease the motion.
+3. Click **Edit text & font** to change wording or font family for the whole clip. Size and colour changes apply at the current playhead and create a keyframe when needed. You can also drag the size number in the inspector.
+4. Higher-numbered text tracks appear above lower ones. Text always appears over video. Drag between text lanes, scroll over their names to see more, or use **Hide** to exclude a lane from preview and export. The × button removes the lane and its clips.
+
+Font sizes and positions use the 960 × 540 preview coordinate system and scale with the export. Projects store font names. Install the same fonts when moving a project between computers.
+
 ## Scope and setup
 
-The timeline shows two video and two audio lanes at once. Older projects open with their visuals on V1. Preview uses 540p, 24 fps proxies. Export decodes the original video at the selected size and frame rate and samples keyframe animation at every output frame. Lower-rate footage repeats frames at higher rates. The bundled sample images are 960 × 540. Imports cache JPEG frames and PCM audio under Godot's user data folder. Export also needs temporary space for decoded source frames and rendered frames at output resolution, especially at 4K or 60 fps. Long sources can take significant disk space and memory. Closing or starting a new project does not automatically save.
+The timeline shows up to two text, two video and two audio lanes at once. Older projects open with their visuals on V1. Preview uses 540p, 24 fps proxies. Export decodes the original video at the selected size and frame rate and samples keyframe animation at every output frame. Lower-rate footage repeats frames at higher rates. The bundled sample images are 960 × 540. Imports cache JPEG frames and PCM audio under Godot's user data folder. Export also needs temporary space for decoded source frames and rendered frames at output resolution, especially at 4K or 60 fps. Long sources can take significant disk space and memory. Closing or starting a new project does not automatically save.
 
 Godot loads still images directly. Video, audio conversion and MP4 export use FFmpeg. This workspace has a local Apple Silicon build in the ignored .tools directory. On another machine install FFmpeg with libx264 on PATH or in /opt/homebrew/bin, /usr/local/bin or /usr/bin. Alternatively, on Apple Silicon run `python3 -m pip install --target .tools imageio-ffmpeg==0.8.2` and `touch .tools/.gdignore`.
 
-Run `./Launch\ Framebay.command -- --test` from Terminal for the graphical smoke test. It checks legacy projects, track movement and visibility, edits the sample, renders and reimports a 1080p60 movie, saves and reloads a project, then exports again.
+Run `./Launch\ Framebay.command -- --test` from Terminal for the graphical smoke test. It checks legacy projects, track movement and visibility, animated text and colour, edits the sample, renders and reimports a 1080p60 movie, saves and reloads a project, then exports again.
