@@ -1,5 +1,8 @@
 extends Control
 
+const AudioFX=preload("res://audio_fx.gd")
+var audio_cache={}
+var channel_mode=false
 const Samples=preload("res://samples.gd")
 const Stage=preload("res://stage.gd")
 const PROXY_FPS=24
@@ -263,9 +266,9 @@ func remove_layer():
 	rebuild()
 
 func clip(id,tr,start):
-	return {"layer":layer if not tr else 0,"id":id,"track":tr,"start":start,"len":assets[id].len,"trim":0.0,"fx":0,"fade":1.0,"keys":[{"at":0.0,"v":[0,0,100,0,100]+([] if tr else NEUTRAL),"ease":3,"curve":[0.2,0.8]}]}
+	return {"layer":layer if not tr else 0,"id":id,"track":tr,"start":start,"len":assets[id].len,"trim":0.0,"fx":0,"fade":1.0,"keys":[{"at":0.0,"v":AudioFX.DEFAULT.duplicate() if tr else [0,0,100,0,100]+NEUTRAL,"ease":3,"curve":[0.2,0.8]}]}
 
-func curve(k,f):
+static func curve(k,f):
 	match int(k.ease):
 		1: return f*f*f
 		2: return 1-pow(1-f,3)
@@ -274,7 +277,7 @@ func curve(k,f):
 		5: return 3*(1-f)*(1-f)*f*k.curve[0]+3*(1-f)*f*f*k.curve[1]+f*f*f
 	return f
 
-func pose(c,t):
+static func pose(c,t):
 	var a=c.keys[0]
 	if t<=a.at: return a.v.duplicate()
 	for b in c.keys.slice(1):
@@ -383,6 +386,41 @@ func rebuild():
 	row=clampi(row,0,maxi(0,doc.channels.size()-2))
 	seek(minf(time,duration()))
 
+# Render only modified clips. Channel gain and mute remain independent.
+func prepare_audio():
+	var used={}
+	for i in doc.clips.size():
+		var c=doc.clips[i]
+		if not c.track: continue
+		var wav=assets[c.id].wav
+		var key=AudioFX.signature(c)
+		if key=="":
+			players[i].stream=wav
+			continue
+		if not audio_cache.has(key):
+			busy=true
+			status="Preparing audio effects…"
+			queue_redraw()
+			worker.start(AudioFX.render.bind(wav.data,wav.mix_rate,2 if wav.stereo else 1,c.duplicate(true),pose))
+			while worker.is_alive(): await get_tree().process_frame
+			var data=worker.wait_to_finish()
+			busy=false
+			status=""
+			if not data is PackedByteArray or data.is_empty():
+				status="Could not process audio"
+				queue_redraw()
+				return false
+			var processed=AudioStreamWAV.new()
+			processed.mix_rate=wav.mix_rate
+			processed.stereo=wav.stereo
+			processed.format=AudioStreamWAV.FORMAT_16_BITS
+			processed.data=data
+			audio_cache[key]=processed
+		players[i].stream=audio_cache[key]
+		used[key]=audio_cache[key]
+	audio_cache=used
+	return true
+
 func sync_audio(force=false):
 	for i in players.size():
 		var p=players[i]
@@ -391,7 +429,7 @@ func sync_audio(force=false):
 		var ch=doc.channels[int(c.track)-1]
 		p.volume_db=linear_to_db(maxf(0.0001,ch.gain/100.0))
 		if not playing or ch.mute or ch.gain==0 or time<c.start or time>=c.start+c.len: p.stop()
-		elif force or not p.playing: p.play(time-c.start+c.trim)
+		elif force or not p.playing: p.play(time-c.start+(c.trim if p.stream==assets[c.id].wav else 0.0))
 
 func seek(t,snap=true):
 	time=maxf(0,round(t*fps)/float(fps) if snap else t)
@@ -399,6 +437,7 @@ func seek(t,snap=true):
 	refresh()
 
 func toggle():
+	if not playing and not await prepare_audio(): return
 	playing=!playing
 	if playing and time>=duration(): time=0; scroll=0
 	sync_audio(true)
@@ -511,10 +550,14 @@ func valid_project(project):
 		for k in c.keys:
 			if not k is Dictionary or not k.has_all(["at","v","ease","curve"]): return false
 			if not k.v is Array: return false
+			if c.track and k.v.size()==5: k.v=AudioFX.DEFAULT.duplicate()
 			if not is_text and not c.track and k.v.size()==5: k.v.append_array(NEUTRAL)
-			if k.v.size()!=(5 if c.track else 9) or not k.curve is Array or k.curve.size()!=2: return false
+			if k.v.size()!=(6 if c.track else 9) or not k.curve is Array or k.curve.size()!=2: return false
 			for value in k.v:
 				if typeof(value) not in [TYPE_FLOAT,TYPE_INT]: return false
+			if c.track:
+				for i in 6:
+					if k.v[i]<AudioFX.MINIMUM[i] or k.v[i]>AudioFX.MAXIMUM[i]: return false
 			if not is_text and not c.track:
 				for i in 4:
 					if k.v[5+i]<EFFECT_MIN[i] or k.v[5+i]>EFFECT_MAX[i]: return false
@@ -574,9 +617,10 @@ func export_movie(path):
 		status="Add a clip before exporting"
 		refresh()
 		return
-	busy=true
 	playing=false
 	sync_audio()
+	if not await prepare_audio(): return
+	busy=true
 	var before=time
 	var dir=ProjectSettings.globalize_path("user://render"+str(Time.get_ticks_usec()))
 	DirAccess.make_dir_recursive_absolute(dir)
@@ -621,7 +665,14 @@ func export_movie(path):
 		var ch=doc.channels[int(c.track)-1]
 		if ch.mute or ch.gain==0: continue
 		n+=1
-		args+=["-ss",str(c.trim),"-t",str(c.len),"-i",assets[c.id].path]
+		var audio_path=assets[c.id].path
+		var offset=c.trim
+		var key=AudioFX.signature(c)
+		if key!="":
+			audio_path=dir+"/processed%d.wav"%n
+			offset=0
+			if audio_cache[key].save_to_wav(audio_path)!=OK: ok=false
+		args+=["-ss",str(offset),"-t",str(c.len),"-i",audio_path]
 		filters+="[%d:a]volume=%f,adelay=%d:all=1[a%d];"%[n,ch.gain/100.0,roundi(c.start*1000),n]
 		labels+="[a%d]"%n
 	if n: args+=["-filter_complex",filters+labels+"amix=inputs=%d:normalize=0,apad[m]"%n,"-map","0:v","-map","[m]","-c:a","aac"]
@@ -771,7 +822,7 @@ func inspector(x,bottom):
 	box(Rect2(x,60,290,bottom-60),PANEL,10)
 	x+=16
 	var c=current()
-	if not c or c.track:
+	if not c or (c.track and channel_mode):
 		label(x,86,240,"Audio channels",WHITE,18,true)
 		button(x,114,258,"+ Add channel",["newchannel"])
 		if channel>0:
@@ -786,9 +837,12 @@ func inspector(x,bottom):
 				label(x,365,250,"Selected clip",SUB)
 				label(x,391,258,c.id.get_file(),WHITE,15,true)
 				button(x,423,258,"Move to this channel",["route"])
+				button(x,469,258,"Clip effects",["audio_tab",false],true)
 		return
-	var effects=show_effects and not c.has("text")
-	if c.has("text"):
+	var effects=show_effects and not c.has("text") and not c.track
+	if c.track:
+		label(x,85,144,"Audio effects",WHITE,18,true)
+	elif c.has("text"):
 		label(x,85,158,"Text animation",WHITE,18,true)
 	else:
 		button(x,70,69,"Motion",["tab",false],not effects,30)
@@ -796,9 +850,12 @@ func inspector(x,bottom):
 	var k=key_at(c)
 	button(x+153,70,105,("− Key" if c.keys.size()>1 else "Reset key") if k else "+ Key",["key"],true,30)
 	var p=pose(c,time-c.start)
-	for i in (4 if effects else 5):
-		var y=116+i*33
-		if effects:
+	for i in (6 if c.track else (4 if effects else 5)):
+		var y=109+i*29 if c.track else 116+i*33
+		if c.track:
+			label(x,y+13,118,AudioFX.LABELS[i],SUB if is_equal_approx(p[i],AudioFX.DEFAULT[i]) else MINT)
+			button(x+124,y,106,"%.1f%s"%[p[i]," %" if i<3 else " dB"],["audio",i],false,25)
+		elif effects:
 			var changed=not is_equal_approx(p[5+i],NEUTRAL[i])
 			label(x,y+13,118,EFFECT_LABELS[i],MINT if changed else SUB)
 			button(x+124,y,106,"%.1f%s"%[p[5+i]," px" if i==0 else " %"],["effect",i],false,27)
@@ -828,6 +885,11 @@ func inspector(x,bottom):
 		var pt=Vector2(x+6+82*(i+1),407-64*active.curve[i])
 		draw_circle(pt,5,WHITE if active.ease==5 else SUB)
 	hit(graph,["curve",active,x])
+	if c.track:
+		button(x,426,258,"Reset audio at playhead",["audio_reset"])
+		button(x,465,258,"Channel settings",["audio_tab",true])
+		label(x,517,260,"Drag values to keyframe this clip",SUB,12)
+		return
 	if c.has("text"):
 		button(x,428,258,"Edit text & font",["edittext"],true,30)
 		label(x,482,126,c.family,SUB,13)
@@ -933,17 +995,16 @@ func timeline(top):
 						draw_colored_polygon(PackedVector2Array([Vector2(a,ty+19),Vector2(a+width,ty+19),Vector2(a,ty+height-3)]),Color(0.75,0.71,1,0.7))
 			if not is_text and b-a>25: label(a+8,ty+10,b-a-14,c.id.get_file().get_basename(),WHITE,12,true)
 			if selected==i: draw_rect(rect.grow(-1),accent,false,2)
-		if track==0:
-			for i in doc.clips.size():
-				var c=doc.clips[i]
-				if c.has("text")!=is_text or c.track or c.layer!=lane: continue
-				for k in c.keys:
-					if k.at<0 or k.at>c.len: continue
-					var kx=left+(c.start+k.at-scroll)*zoom
-					if kx<left or kx>end: continue
-					var pos=Vector2(maxf(left+5,kx),ty+height-7)
-					diamond(pos,MINT if selected==i else WHITE)
-					hit(Rect2(pos-Vector2(7,8),Vector2(14,16)),["diamond",i,k])
+		for i in doc.clips.size():
+			var c=doc.clips[i]
+			if c.has("text")!=is_text or c.track!=track or (not track and c.layer!=lane): continue
+			for k in c.keys:
+				if k.at<0 or k.at>c.len: continue
+				var kx=left+(c.start+k.at-scroll)*zoom
+				if kx<left or kx>end: continue
+				var pos=Vector2(maxf(left+5,kx),ty+height-7)
+				diamond(pos,MINT if selected==i else WHITE)
+				hit(Rect2(pos-Vector2(7,8),Vector2(14,16)),["diamond",i,k])
 	var play=left+(time-scroll)*zoom
 	if play>=left and play<=end:
 		draw_line(Vector2(play,y+62),Vector2(play,y+293),MINT,2)
@@ -981,7 +1042,7 @@ func _input(e):
 
 func action(a,p):
 	var c=current()
-	if c and not c.track and a[0] in ["field","key","curve","ease","edittext","position","effect","preset"]:
+	if c and a[0] in ["audio","audio_reset","field","key","curve","ease","edittext","position","effect","preset"]:
 		if time<c.start or time>=c.start+c.len:
 			seek(clampf(time,c.start,c.start+c.len-1.0/float(fps)))
 	if playing and a[0]!="play": toggle(); seek(time)
@@ -1042,6 +1103,7 @@ func action(a,p):
 		"rename": ask("Channel name",doc.channels[channel-1].name,func(s): checkpoint(); doc.channels[channel-1].name=s)
 		"deletechannel": delete_channel()
 		"channel":
+			channel_mode=true
 			channel=a[1]
 			if c and not c.track: selected=-1
 		"mute":
@@ -1057,7 +1119,7 @@ func action(a,p):
 			if c: checkpoint(); doc.clips.remove_at(selected); selected=-1; rebuild()
 		"clip":
 			selected=a[1]; c=current()
-			if c.track: channel=int(c.track)
+			if c.track: channel=int(c.track); channel_mode=false
 			elif c.has("text"): target_text(c.layer)
 			else: select_layer(c.layer)
 			var mode="move"
@@ -1068,17 +1130,27 @@ func action(a,p):
 			seek(clampf(scroll+(p.x-174)/zoom,c.start,c.start+c.len-1.0/float(fps)))
 		"diamond":
 			selected=a[1]
-			if current().has("text"): target_text(current().layer)
+			if current().track: channel=int(current().track); channel_mode=false
+			elif current().has("text"): target_text(current().layer)
 			else: select_layer(current().layer)
 			checkpoint()
 			seek(current().start+a[2].at,false)
 			drag=["diamond",a[2],p.x,a[2].at]
+		"audio_tab": channel_mode=a[1]
+		"audio_reset":
+			checkpoint()
+			key_at(c,true).v=AudioFX.DEFAULT.duplicate()
+		"audio":
+			checkpoint()
+			var k=key_at(c,true)
+			drag=["audio",p.x,k,a[1],k.v[a[1]]]
 		"key":
-			if c and not c.track:
+			if c:
 				checkpoint()
 				var k=key_at(c)
 				if k and c.keys.size()>1: c.keys.erase(k)
 				elif not k: key_at(c,true)
+				elif c.track: k.v=AudioFX.DEFAULT.duplicate()
 				else: k.v=[0,0,100,0,100]+(k.v.slice(5) if c.has("text") else NEUTRAL)
 		"tab": show_effects=a[1]
 		"preset":
@@ -1103,6 +1175,9 @@ func action(a,p):
 func motion(p):
 	var c=current()
 	match drag[0]:
+		"audio":
+			var i=drag[3]
+			drag[2].v[i]=clampf(drag[4]+(p.x-drag[1])*(1.0 if i<3 else 0.1),AudioFX.MINIMUM[i],AudioFX.MAXIMUM[i])
 		"position":
 			var pos=drag[3]+(p-drag[1])*960.0/preview_rect.size.x
 			drag[2].v[0]=pos.x
@@ -1153,16 +1228,40 @@ func motion(p):
 				c.len=clampf(base.len+dt,1.0/float(fps),limit)
 	refresh()
 
+func test_audio():
+	var impulse=PackedByteArray()
+	impulse.resize(24000*4)
+	impulse.encode_s16(0,12000)
+	var c=doc.clips[2].duplicate(true)
+	c.len=1.0
+	for i in 6:
+		c.keys[0].v=AudioFX.DEFAULT.duplicate()
+		c.keys[0].v[i]=[50,100,100,6,6,6][i]
+		var data=AudioFX.render(impulse,24000,2,c,pose)
+		assert(data.size()==impulse.size())
+		assert(data!=impulse)
+		for j in 24000: assert(data.decode_s16(j*4+2)==0)
+		if i==0: assert(data.decode_s16(0)==6000)
+		if i==1:
+			assert(data.decode_s16(713*4)>100)
+			assert(absi(data.decode_s16(2*713*4))<data.decode_s16(713*4))
+		if i==2:
+			assert(data.decode_s16(7200*4)==12000)
+			assert(data.decode_s16(14400*4)==5160)
+		if i>=3: assert(data.decode_s16(0)>12000)
+	print("Stereo isolation, volume, reverb, echo and EQ OK")
+
 func test_editor():
 	await get_tree().process_frame
 	await RenderingServer.frame_post_draw
 	get_viewport().get_texture().get_image().save_png("/tmp/framebay.png")
+	test_audio()
 	assert(duration()==12)
 	var old=JSON.parse_string(JSON.stringify(doc))
 	for field in ["fps","resolution","layers","titles"]: old.erase(field)
 	for c in old.clips:
 		c.erase("layer")
-		for k in c.keys: k.v=k.v.slice(0,5)
+		for k in c.keys: k.v=[0,0,100,0,100] if c.track else k.v.slice(0,5)
 	assert(valid_project(old) and old.layers==[true] and old.clips[1].layer==0)
 	action(["clip",0,174,681],Vector2(252,size.y-160))
 	motion(Vector2(252,size.y-215))
@@ -1265,6 +1364,32 @@ func test_editor():
 	remove_text_lane(1)
 	assert(doc.titles.size()==1)
 	print("Text layers, visibility, size, colour and motion OK")
+	selected=2
+	seek(0.75)
+	for i in 6:
+		action(["audio",i],Vector2.ZERO)
+		motion(Vector2([-25,35,30,30,-20,40][i],0))
+		drag=[]
+	assert(current().keys.size()==2)
+	assert(pose(current(),0.375)[0]==87.5)
+	await RenderingServer.frame_post_draw
+	get_viewport().get_texture().get_image().save_png("/tmp/framebay-audio.png")
+	seek(1.0)
+	action(["audio",0],Vector2.ZERO)
+	motion(Vector2(-100,0))
+	drag=[]
+	var prepared=await prepare_audio()
+	assert(prepared)
+	var processed=players[2].stream
+	assert(processed!=assets[current().id].wav)
+	assert(processed.data.decode_s16(27000*2)==0)
+	prepared=await prepare_audio()
+	assert(prepared and processed==players[2].stream)
+	seek(0.5)
+	await toggle()
+	assert(players[2].playing and players[2].stream==processed)
+	toggle()
+	print("Audio animation and cache OK")
 	var path=ProjectSettings.globalize_path("user://framebay-test.mp4")
 	await export_movie(path)
 	while busy: await get_tree().process_frame
@@ -1287,6 +1412,8 @@ func test_editor():
 	file_chosen(project_path)
 	while busy: await get_tree().process_frame
 	assert(doc.clips.size()==6)
+	assert(pose(doc.clips[2],0.75)==[75.0,35.0,30.0,3.0,-2.0,4.0])
+	assert(AudioFX.signature(doc.clips[5])=="")
 	assert(pose(doc.clips[0],0.25).slice(5)==[3.0,6.0,120.0,50.0])
 	assert(doc.clips[3].text==title.text and doc.clips[3].family==title.family and pose(doc.clips[3],0.5)[5]==64)
 	seek(2)

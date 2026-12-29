@@ -12,6 +12,16 @@ Double-click **Launch Framebay.command** on this Mac, or import `project.godot` 
 - For a dissolve, slide or zoom, drag the incoming clip over the end of the previous one. Select the incoming clip, cycle **Transition in** and drag its duration in seconds. Match the overlap to the duration. An uncovered area shows black.
 - Click the project title to rename it. **Save** writes a .framebay file with local source references. Keep source files in place. **Export MP4** offers 540p, 720p, 1080p, 1440p and 2160p (4K) at 24, 25, 30, 50 or 60 fps. Choose the settings, click **Choose file…** and save the MP4. Save the project again to retain the settings. Output is H.264 with AAC when audio is present. The chosen frame rate also controls timeline stepping. Existing keyframes retain their timing.
 
+## Audio effects and keyframes
+
+Click an audio clip to open **Audio effects**. Drag a value horizontally at the desired time to create or update a keyframe. Each diamond stores all six controls. Drag it to retime the changes, or adjust the outgoing curve to change how the sound moves toward the next key.
+
+- **Volume** ranges from silence to 200%. For a fade-in, set the first key to 0%, move forward one second and set volume to 100%.
+- **Reverb** and **Echo** control the amount of reflected sound from 0 to 100%. Echo repeats every 300 ms. Both effects stop at the clip boundary.
+- **Bass**, **Mids** and **Treble** each allow ±12 dB of gain. The equalizer splits the signal at 250 Hz and 4 kHz. Lower clip volume if boosts cause distortion.
+
+**Reset audio at playhead** restores neutral settings there. **Channel settings** controls overall gain, routing and mute separately. Playback and export share the processed clip. The first playback after an edit may take time to prepare long clips. Waveforms show the original audio.
+
 ## Video effects
 
 Select a video or still image on the timeline and open **Effects** beside **Motion**. Drag the numbers horizontally to adjust blur (0–40 preview pixels), brightness (−100% to +100%), contrast (0–250%) and saturation (0–250%). Each clip is filtered separately before compositing, so titles and other layers keep their own colours.
@@ -35,4 +45,4 @@ The timeline shows up to two text, two video and two audio lanes at once. Older 
 
 Godot loads still images directly. Video, audio conversion and MP4 export use FFmpeg. This workspace has a local Apple Silicon build in the ignored .tools directory. On another machine install FFmpeg with libx264 on PATH or in /opt/homebrew/bin, /usr/local/bin or /usr/bin. Alternatively, on Apple Silicon run `python3 -m pip install --target .tools imageio-ffmpeg==0.8.2` and `touch .tools/.gdignore`.
 
-Run `./Launch\ Framebay.command -- --test` from Terminal for the graphical smoke test. It checks legacy projects, track movement and visibility, animated text, all four effects and interpolation, edits the sample, renders and reimports a 1080p60 movie, saves and reloads a project, then exports again.
+Run `./Launch\ Framebay.command -- --test` from Terminal for the graphical smoke test. It checks stereo isolation, audio effects, fades, legacy projects, track movement and visibility, animated text, all four effects and interpolation, edits the sample, renders and reimports a 1080p60 movie, saves and reloads a project, then exports again.
