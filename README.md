@@ -12,6 +12,14 @@ Double-click **Launch Framebay.command** on this Mac, or import `project.godot` 
 - For a dissolve, slide or zoom, drag the incoming clip over the end of the previous one. Select the incoming clip, cycle **Transition in** and drag its duration in seconds. Match the overlap to the duration. An uncovered area shows black.
 - Click the project title to rename it. **Save** writes a .framebay file with local source references. Keep source files in place. **Export MP4** offers 540p, 720p, 1080p, 1440p and 2160p (4K) at 24, 25, 30, 50 or 60 fps. Choose the settings, click **Choose file…** and save the MP4. Save the project again to retain the settings. Output is H.264 with AAC when audio is present. The chosen frame rate also controls timeline stepping. Existing keyframes retain their timing.
 
+## Video effects
+
+Select a video or still image on the timeline and open **Effects** beside **Motion**. Drag the numbers horizontally to adjust blur (0–40 preview pixels), brightness (−100% to +100%), contrast (0–250%) and saturation (0–250%). Each clip is filtered separately before compositing, so titles and other layers keep their own colours.
+
+- Move the playhead and adjust a value to record a key. Motion and effects share the same keyframes and outgoing easing curve. Removing a diamond removes the whole key.
+- Try **Mono**, **Vivid** or **Dream** to set all four effects at the playhead. **Reset effects at playhead** restores neutral values there and preserves motion.
+- To animate a fade to black and white, start with saturation at 100%, move forward one second, then drag saturation to 0%. Play from the first key to preview the change.
+
 ## Text tracks
 
 1. Move the playhead and click **+ Text**. Type one or more lines, choose an installed font, size and colour, then select an existing text lane or **+ New text track**. Click **Apply** to create a three-second clip. Drag its edges to change the duration.
@@ -27,4 +35,4 @@ The timeline shows up to two text, two video and two audio lanes at once. Older 
 
 Godot loads still images directly. Video, audio conversion and MP4 export use FFmpeg. This workspace has a local Apple Silicon build in the ignored .tools directory. On another machine install FFmpeg with libx264 on PATH or in /opt/homebrew/bin, /usr/local/bin or /usr/bin. Alternatively, on Apple Silicon run `python3 -m pip install --target .tools imageio-ffmpeg==0.8.2` and `touch .tools/.gdignore`.
 
-Run `./Launch\ Framebay.command -- --test` from Terminal for the graphical smoke test. It checks legacy projects, track movement and visibility, animated text and colour, edits the sample, renders and reimports a 1080p60 movie, saves and reloads a project, then exports again.
+Run `./Launch\ Framebay.command -- --test` from Terminal for the graphical smoke test. It checks legacy projects, track movement and visibility, animated text, all four effects and interpolation, edits the sample, renders and reimports a 1080p60 movie, saves and reloads a project, then exports again.

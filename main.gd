@@ -16,6 +16,11 @@ var fps:int:
 	get: return int(doc.fps)
 const FX=["None","Dissolve","Slide left","Zoom"]
 const EASE=["Linear","Ease in","Ease out","Smooth","Hold","Custom"]
+const NEUTRAL=[0,0,100,100]
+const EFFECT_LABELS=["Blur","Brightness","Contrast","Saturation"]
+const EFFECT_MIN=[0,-100,0,0]
+const EFFECT_MAX=[40,100,250,250]
+var show_effects=false
 const LABELS=["Position X","Position Y","Scale","Rotation","Opacity"]
 const MINT=Color("68ebcd")
 const SUB=Color("929baa")
@@ -203,7 +208,7 @@ func _ready():
 	assets[song]=sound(song)
 	doc.media.append(song)
 	var first=clip("Golden hour",0,0)
-	first.keys.append({"at":6.458333333333333,"v":[-20,0,126,0,100],"ease":3,"curve":[0.2,0.8]})
+	first.keys.append({"at":6.458333333333333,"v":[-20,0,126,0,100]+NEUTRAL,"ease":3,"curve":[0.2,0.8]})
 	var second=clip("Blue hour",0,5.5)
 	second.fx=1
 	second.layer=1
@@ -258,7 +263,7 @@ func remove_layer():
 	rebuild()
 
 func clip(id,tr,start):
-	return {"layer":layer if not tr else 0,"id":id,"track":tr,"start":start,"len":assets[id].len,"trim":0.0,"fx":0,"fade":1.0,"keys":[{"at":0.0,"v":[0,0,100,0,100],"ease":3,"curve":[0.2,0.8]}]}
+	return {"layer":layer if not tr else 0,"id":id,"track":tr,"start":start,"len":assets[id].len,"trim":0.0,"fx":0,"fade":1.0,"keys":[{"at":0.0,"v":[0,0,100,0,100]+([] if tr else NEUTRAL),"ease":3,"curve":[0.2,0.8]}]}
 
 func curve(k,f):
 	match int(k.ease):
@@ -303,9 +308,17 @@ func duration():
 	for c in doc.clips: end=maxf(end,c.start+c.len)
 	return end
 
-func frame(c,t):
+func filtered_texture(a,blur):
+	if blur and not a.get("mips",false):
+		var img=a.tex.get_image()
+		img.generate_mipmaps()
+		a.tex=ImageTexture.create_from_image(img)
+		a.mips=true
+	return a.tex
+
+func frame(c,t,blur=false):
 	var a=assets[c.id]
-	if not a.has("dir"): return a.tex
+	if not a.has("dir"): return filtered_texture(a,blur)
 	var prefix=a.dir+"/"
 	var sample_rate=PROXY_FPS
 	var count=roundi(a.len*sample_rate)
@@ -320,9 +333,11 @@ func frame(c,t):
 		if not img:
 			render_error=true
 			return null
+		if blur: img.generate_mipmaps()
+		a.mips=blur
 		a.tex=ImageTexture.create_from_image(img)
 		a.index=index
-	return a.tex
+	return filtered_texture(a,blur)
 
 func sound(path):
 	var wav=AudioStreamWAV.load_from_file(path)
@@ -338,7 +353,7 @@ func sound(path):
 	return {"audio":true,"wav":wav,"len":wav.get_length(),"peaks":peaks,"path":path}
 
 func refresh():
-	stage.queue_redraw()
+	stage.sync()
 	queue_redraw()
 
 func checkpoint():
@@ -495,9 +510,14 @@ func valid_project(project):
 		if not c.keys is Array or c.keys.is_empty(): return false
 		for k in c.keys:
 			if not k is Dictionary or not k.has_all(["at","v","ease","curve"]): return false
-			if not k.v is Array or k.v.size()!=(9 if is_text else 5) or not k.curve is Array or k.curve.size()!=2: return false
+			if not k.v is Array: return false
+			if not is_text and not c.track and k.v.size()==5: k.v.append_array(NEUTRAL)
+			if k.v.size()!=(5 if c.track else 9) or not k.curve is Array or k.curve.size()!=2: return false
 			for value in k.v:
 				if typeof(value) not in [TYPE_FLOAT,TYPE_INT]: return false
+			if not is_text and not c.track:
+				for i in 4:
+					if k.v[5+i]<EFFECT_MIN[i] or k.v[5+i]>EFFECT_MAX[i]: return false
 			if is_text and (k.v[5]<4 or k.v[5]>400): return false
 			if not k.ease is float or k.ease<0 or k.ease>=EASE.size(): return false
 	return true
@@ -767,16 +787,28 @@ func inspector(x,bottom):
 				label(x,391,258,c.id.get_file(),WHITE,15,true)
 				button(x,423,258,"Move to this channel",["route"])
 		return
-	label(x,85,158,"Text animation" if c.has("text") else "Animation",WHITE,18,true)
+	var effects=show_effects and not c.has("text")
+	if c.has("text"):
+		label(x,85,158,"Text animation",WHITE,18,true)
+	else:
+		button(x,70,69,"Motion",["tab",false],not effects,30)
+		button(x+74,70,70,"Effects",["tab",true],effects,30)
 	var k=key_at(c)
 	button(x+153,70,105,("− Key" if c.keys.size()>1 else "Reset key") if k else "+ Key",["key"],true,30)
 	var p=pose(c,time-c.start)
-	for i in 5:
+	for i in (4 if effects else 5):
 		var y=116+i*33
-		label(x,y+13,118,LABELS[i],SUB)
-		button(x+124,y,106,"%.1f%s"%[p[i],[" px"," px"," %","°"," %"][i]],["field",i],false,27)
+		if effects:
+			var changed=not is_equal_approx(p[5+i],NEUTRAL[i])
+			label(x,y+13,118,EFFECT_LABELS[i],MINT if changed else SUB)
+			button(x+124,y,106,"%.1f%s"%[p[5+i]," px" if i==0 else " %"],["effect",i],false,27)
+		else:
+			label(x,y+13,118,LABELS[i],SUB)
+			button(x+124,y,106,"%.1f%s"%[p[i],[" px"," px"," %","°"," %"][i]],["field",i],false,27)
 		diamond(Vector2(x+247,y+13),MINT if k else SUB,6)
 		hit(Rect2(x+233,y,27,27),["key"])
+	if effects:
+		button(x,250,258,"Reset effects at playhead",["preset",NEUTRAL],false,29)
 	draw_line(Vector2(x,290),Vector2(x+258,290),LINE)
 	label(x,313,130,"Outgoing curve",WHITE,14,true)
 	var active=c.keys[0]
@@ -803,6 +835,13 @@ func inspector(x,bottom):
 		box(Rect2(x+212,467,46,30),Color(p[6],p[7],p[8]))
 		hit(Rect2(x+212,467,46,30),["edittext"])
 		label(x,517,260,"Drag in preview to position text",SUB,12)
+		return
+	if effects:
+		label(x,439,240,"Presets",WHITE,14,true)
+		button(x,459,78,"Mono",["preset",[0,0,110,0]])
+		button(x+84,459,82,"Vivid",["preset",[0,3,115,145]])
+		button(x+172,459,86,"Dream",["preset",[4,8,88,85]])
+		label(x,517,260,"Drag values to keyframe this clip",SUB,12)
 		return
 	label(x,443,110,"Transition in",WHITE,14,true)
 	button(x+116,428,142,FX[int(c.fx)]+"   ›",["fx"],false,30)
@@ -942,7 +981,7 @@ func _input(e):
 
 func action(a,p):
 	var c=current()
-	if c and not c.track and a[0] in ["field","key","curve","ease","edittext","position"]:
+	if c and not c.track and a[0] in ["field","key","curve","ease","edittext","position","effect","preset"]:
 		if time<c.start or time>=c.start+c.len:
 			seek(clampf(time,c.start,c.start+c.len-1.0/float(fps)))
 	if playing and a[0]!="play": toggle(); seek(time)
@@ -1040,7 +1079,16 @@ func action(a,p):
 				var k=key_at(c)
 				if k and c.keys.size()>1: c.keys.erase(k)
 				elif not k: key_at(c,true)
-				else: k.v=[0,0,100,0,100]+k.v.slice(5)
+				else: k.v=[0,0,100,0,100]+(k.v.slice(5) if c.has("text") else NEUTRAL)
+		"tab": show_effects=a[1]
+		"preset":
+			checkpoint()
+			var k=key_at(c,true)
+			k.v=k.v.slice(0,5)+a[1]
+		"effect":
+			checkpoint()
+			var k=key_at(c,true)
+			drag=["effect",p.x,k,a[1],k.v[5+a[1]]]
 		"field":
 			checkpoint()
 			var k=key_at(c,true)
@@ -1063,6 +1111,10 @@ func motion(p):
 		"curve": drag[1].curve[drag[2]]=clampf((407-p.y)/64,0,1)
 		"gain": doc.channels[channel-1].gain=clampf(drag[2]+p.x-drag[1],0,200)
 		"fade": c.fade=clampf(drag[2]+(p.x-drag[1])/60,0.05,c.len)
+		"effect":
+			var i=drag[3]
+			var sensitivity=0.2 if i==0 else 1.0
+			drag[2].v[5+i]=clampf(drag[4]+(p.x-drag[1])*sensitivity,EFFECT_MIN[i],EFFECT_MAX[i])
 		"field":
 			var i=drag[3]
 			drag[2].v[i]=clampf(drag[4]+p.x-drag[1],[-1920,-1080,1,-720,0,4][i],[1920,1080,500,720,100,400][i])
@@ -1108,7 +1160,9 @@ func test_editor():
 	assert(duration()==12)
 	var old=JSON.parse_string(JSON.stringify(doc))
 	for field in ["fps","resolution","layers","titles"]: old.erase(field)
-	for c in old.clips: c.erase("layer")
+	for c in old.clips:
+		c.erase("layer")
+		for k in c.keys: k.v=k.v.slice(0,5)
 	assert(valid_project(old) and old.layers==[true] and old.clips[1].layer==0)
 	action(["clip",0,174,681],Vector2(252,size.y-160))
 	motion(Vector2(252,size.y-215))
@@ -1151,6 +1205,29 @@ func test_editor():
 	doc.clips[1].start=0.5
 	doc.clips[1].len=1
 	doc.clips[2].len=1.5
+	seek(0)
+	selected=0
+	action(["tab",true],Vector2.ZERO)
+	await RenderingServer.frame_post_draw
+	var base=view.get_texture().get_image()
+	for i in 4:
+		action(["effect",i],Vector2.ZERO)
+		motion(Vector2([50,30,60,-100][i],0))
+		drag=[]
+		await RenderingServer.frame_post_draw
+		var changed=view.get_texture().get_image()
+		assert(changed.get_data()!=base.get_data())
+		if i==3:
+			var grey=changed.get_pixel(400,110)
+			assert(absf(grey.r-grey.b)<0.01)
+		action(["preset",NEUTRAL],Vector2.ZERO)
+	seek(0.5)
+	action(["preset",[6,12,140,0]],Vector2.ZERO)
+	assert(pose(current(),0.25).slice(5)==[3.0,6.0,120.0,50.0])
+	seek(0.25)
+	await RenderingServer.frame_post_draw
+	get_viewport().get_texture().get_image().save_png("/tmp/framebay-effects.png")
+	print("Effects and interpolation OK")
 	seek(0)
 	action(["newtext"],Vector2.ZERO)
 	wording.text="ALPINE DUSK"
@@ -1210,6 +1287,7 @@ func test_editor():
 	file_chosen(project_path)
 	while busy: await get_tree().process_frame
 	assert(doc.clips.size()==6)
+	assert(pose(doc.clips[0],0.25).slice(5)==[3.0,6.0,120.0,50.0])
 	assert(doc.clips[3].text==title.text and doc.clips[3].family==title.family and pose(doc.clips[3],0.5)[5]==64)
 	seek(2)
 	await RenderingServer.frame_post_draw

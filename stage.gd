@@ -1,20 +1,49 @@
 extends Node2D
 
 var editor
-func _draw():
-	draw_rect(Rect2(0,0,960,540),Color.BLACK)
-	var t=editor.time
+const FILTER=preload("res://effects.gdshader")
+var sprites=[]
+var used=0
+
+func _ready():
+	var background=ColorRect.new()
+	background.color=Color.BLACK
+	background.size=Vector2(960,540)
+	background.z_index=-2
+	add_child(background)
+
+func sync():
+	used=0
 	for layer in editor.doc.layers.size():
-		if editor.doc.layers[layer]: draw_layer(layer,t)
+		if editor.doc.layers[layer]: draw_layer(layer,editor.time)
+	for i in range(used,sprites.size()):
+		sprites[i].hide()
+		sprites[i].texture=null
+	queue_redraw()
+
+func next_sprite():
+	if used==sprites.size():
+		var sprite=Sprite2D.new()
+		sprite.z_index=-1
+		sprite.texture_repeat=CanvasItem.TEXTURE_REPEAT_DISABLED
+		sprite.material=ShaderMaterial.new()
+		sprite.material.shader=FILTER
+		add_child(sprite)
+		sprites.append(sprite)
+	used+=1
+	return sprites[used-1]
+
+func _draw():
+	var t=editor.time
 	for lane in editor.doc.titles.size():
 		if editor.doc.titles[lane]: draw_titles(lane,t)
 
 func draw_layer(layer,t):
 	for c in editor.doc.clips:
 		if c.has("text") or c.track!=0 or c.layer!=layer or t<c.start or t>=c.start+c.len: continue
-		var tex=editor.frame(c,t-c.start+c.trim)
-		if not tex: continue
 		var p=editor.pose(c,t-c.start)
+		var tex=editor.frame(c,t-c.start+c.trim,p[5]>0)
+		if not tex: continue
 		var alpha=p[4]/100.0
 		var f=clampf((t-c.start)/c.fade,0,1)
 		var sz=tex.get_size()
@@ -24,9 +53,19 @@ func draw_layer(layer,t):
 			1: alpha*=f
 			2: pos.x+=960*(1-f)
 			3: scale_factor*=1.5-0.5*f; alpha*=f
-		draw_set_transform(pos,deg_to_rad(p[3]),Vector2.ONE*scale_factor)
-		draw_texture(tex,-sz/2,Color(1,1,1,alpha))
-		draw_set_transform(Vector2.ZERO)
+		var sprite=next_sprite()
+		sprite.show()
+		sprite.texture=tex
+		sprite.texture_filter=CanvasItem.TEXTURE_FILTER_LINEAR_WITH_MIPMAPS if p[5]>0 else CanvasItem.TEXTURE_FILTER_LINEAR
+		sprite.position=pos
+		sprite.rotation=deg_to_rad(p[3])
+		sprite.scale=Vector2.ONE*scale_factor
+		sprite.modulate.a=alpha
+		var mat=sprite.material
+		mat.set_shader_parameter("radius",p[5]/scale_factor)
+		mat.set_shader_parameter("brightness",p[6]/100.0)
+		mat.set_shader_parameter("contrast",p[7]/100.0)
+		mat.set_shader_parameter("saturation",p[8]/100.0)
 
 func draw_titles(lane,t):
 	for c in editor.doc.clips:
